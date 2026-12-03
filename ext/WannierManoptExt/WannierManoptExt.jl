@@ -765,5 +765,134 @@ function Wannier.solve(prob::Problem{<:Model{T}, <:Objective, <:XYLayout}, solve
     )::LocalizationResult{Array{Complex{T}, 3}, Float64}
 end
 
+struct CovariantStiefelMesh{T <: Real} <: _AbstractStiefelMesh{T}
+    nb::Int
+    nw::Int
+    nk::Int
+    nk_fbz::Int
+    dim::Int
+    grassmann::Bool
+    ibz_mesh::ConstrainedStiefelMesh{T}
+    sc::Wannier.SymmetryConstraint{T}
+    included_ibz::BitMatrix
+    weights::Vector{T}
+    q_coeffs::Vector{Vector{T}}
+    xy_ibz::Wannier._XYStructure
+end
+
+_mesh_nk(M::CovariantStiefelMesh) = M.nk_fbz
+MB.inner(M::CovariantStiefelMesh{T}, _, X, Y) where {T} =
+    sum((M.weights[i] * real(dot(view(X, :, :, i), view(Y, :, :, i))) for i in 1:M.nk); init = zero(T))
+MB.norm(M::CovariantStiefelMesh, p, X) = sqrt(MB.inner(M, p, X, X))
+
+function MB.project!(M::CovariantStiefelMesh, Y, q, X)
+    Wannier.project_mfroz_rgrad!(Y, X, q, M.ibz_mesh.frozen, M.included_ibz)
+    Wannier.project_covariant!(Y, M.sc)
+    Wannier.project_mfroz_rgrad!(Y, Y, q, M.ibz_mesh.frozen, M.included_ibz)
+    return Wannier._project_ibz_phases!(Y, q, M.weights, M.nk_fbz, M.q_coeffs)
+end
+
+function MB.retract_polar_fused!(M::CovariantStiefelMesh, q, p, X, t::Number)
+    xi_buf = copy(X)
+    Wannier.project_covariant!(xi_buf, M.sc)
+    Wannier.project_mfroz_rgrad!(xi_buf, xi_buf, p, M.ibz_mesh.frozen, M.included_ibz)
+    return MB.retract_polar_fused!(M.ibz_mesh, q, p, xi_buf, t)
+end
+
+const _SymProblem = Problem{
+    <:SymmetricModel,
+    <:Objective,
+    <:Union{Wannier.SchurLayout, Wannier.SymmetricXYLayout},
+}
+
+function _setup_manopt_symmetric(prob::_SymProblem, solver)
+    sm, obj = prob.model, prob.objective
+    sc = sm.constraint
+    ws_sym = prob.workspace isa Wannier.SchurWorkspace ? prob.workspace.inner : prob.workspace
+    T = real(eltype(sm.gauges))
+    gr = Wannier._is_grassmann(obj)
+    p = Wannier.finalize_result(sm, prob.layout, Wannier.initial_variables(sm, prob.layout))
+    ictx = Wannier._ibz_tangent_context(sm, p; grassmann = gr)
+    nb, nw, nki = n_bands(sm), n_wannier(sm), n_kpoints(sm)
+    xy_ibz = Wannier._xy_structure(sm.frozen_states, nw, ictx.included_ibz)
+    if !_is_admissible_xy(p, sm.frozen_states, ictx.included_ibz)
+        p = Wannier._xy_retract(p, sm.frozen_states, xy_ibz)
+    end
+    ibz_mesh = ConstrainedStiefelMesh{T}(
+        nb, nw, nki, 0, gr, Matrix(sm.frozen_states), Matrix(ictx.included_ibz),
+        _RetractScratch(T, nb, nw),
+    )
+    M = CovariantStiefelMesh{T}(
+        nb, nw, nki, ictx.nk_fbz, ictx.dim_sym, gr, ibz_mesh, sc,
+        ictx.included_ibz, ictx.weights, ictx.q_coeffs, xy_ibz,
+    )
+    if solver.perturbation > 0
+        ξ = randn(Random.Xoshiro(something(solver.seed, 0x0000000000000001)), eltype(p), size(p))
+        MB.project!(M, ξ, p, ξ)
+        MB.retract_polar_fused!(M, p, p, ξ, solver.perturbation)
+    end
+    r_buf = if ws_sym isa Wannier.SymmetricFullMeshWorkspace
+        ws_sym.full.r
+    elseif obj isa Union{Wannier.Frechet, Wannier.ConstrainedCenters{<:Wannier.Frechet}}
+        ws_sym.frechet_centers
+    else
+        ws_sym.r
+    end
+    if obj isa Union{Wannier.Frechet, Wannier.ConstrainedCenters{<:Wannier.Frechet}}
+        r_buf .= evaluate(sm, obj isa Wannier.ConstrainedCenters ? obj.objective : obj, p).r
+    end
+    eval_f!(q) = Wannier.fg!(true, nothing, sm, obj, q, ws_sym)
+    function eval_g!(G, q)
+        Wannier.fg!(nothing, ws_sym.G_ibz, sm, obj, q, ws_sym)
+        @inbounds for i in 1:nki
+            view(G, :, :, i) .= view(ws_sym.G_ibz, :, :, i) ./ M.weights[i]
+        end
+        return G
+    end
+    proj_q!(::AbstractManifold, Y, q, X) = MB.project!(M, Y, q, X)
+    function make_precond(α)
+        solver.precondition === :laplacian || return (false, proj_q!)
+        P = Wannier._IBZBlockPreconditioner(sm, p, α; grassmann = gr)
+        apply_p!(::AbstractManifold, Y, q, X) = (
+            Wannier._apply_ibz_precond!(Y, P, q, X);
+            MB.project!(M, Y, q, Y)
+        )
+        return (true, apply_p!)
+    end
+    ctx = _build_manopt_ctx(M, p, ws_sym, obj, eval_f!, eval_g!, proj_q!, make_precond, solver)
+    return ctx, () -> r_buf
+end
+
+function Wannier.solve(prob::Problem{<:SymmetricModel{T}, <:Objective, <:Union{Wannier.SchurLayout, Wannier.SymmetricXYLayout}}, solver::ManoptLBFGS) where {T <: Real}
+    return _run_manopt_lbfgs(_setup_manopt_symmetric(prob, solver)[1], solver)::LocalizationResult{Array{Complex{T}, 3}, Float64}
+end
+
+function Wannier.solve(prob::Problem{<:SymmetricModel{T}, <:Objective, <:Union{Wannier.SchurLayout, Wannier.SymmetricXYLayout}}, solver::ManoptTrustRegions) where {T <: Real}
+    sm, obj = prob.model, prob.objective
+    _check_hvp_available(sm, obj)
+    ctx, r_src = _setup_manopt_symmetric(prob, solver)
+    M = ctx.M
+    X_hvp = similar(ctx.p)
+    gr = Wannier._is_grassmann(obj)
+    hvp_ws = Wannier._build_hvp_workspace(sm, obj, ctx.p)
+    return _run_manopt_tr(
+        ctx,
+        hvp_ws,
+        r_src,
+        (Y, q, X) -> (
+            MB.project!(M, X_hvp, q, X);
+            Wannier._riemannian_hvp_ibz!(Y, hvp_ws, sm, obj, q, X_hvp);
+            MB.project!(M, Y, q, Y)
+        ),
+        (hws, q, ne) -> Wannier._ibz_sym_hessian_extremes(
+            hws, sm, Wannier._ibz_tangent_context(sm, q; grassmann = gr), obj, q;
+            iterations = 80, rng = Random.Xoshiro(0x5eed + ne),
+            eigenvector = true, early_exit_negative_rtol = solver.saddle_tol,
+            ibz_eigenvector = true,
+        ),
+        solver;
+        guard_ov = Wannier._stops_on_vanishing_overlap(obj),
+    )::LocalizationResult{Array{Complex{T}, 3}, Float64}
+end
 
 end # module

@@ -33,6 +33,8 @@
 # overlaps it slices from the full mesh (V = 1 at the subgroup's
 # representatives, whose states are those of the group).
 
+export invariant_subgroup_indices
+
 """
     SymmetryConstraint(sc::SymmetryConstraint, operations; eigenvalues = nothing, atol_degeneracy = 1e-4)
 
@@ -58,6 +60,7 @@ function SymmetryConstraint(
         sc::SymmetryConstraint{T}, operations::AbstractVector{<:Integer};
         eigenvalues::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
         atol_degeneracy::Real = 1.0e-4,
+        kstencil::KSpaceStencil = sc.neighbor_stars.kstencil,
     ) where {T}
     G = symmetry_operations(sc)
     spinors = isspinor(sc)
@@ -67,7 +70,6 @@ function SymmetryConstraint(
 
     bloch = sc.bloch_symmetry
     kpts_fbz = sc.kpoint_stars.kpoints_fbz
-    kstencil = sc.neighbor_stars.kstencil
     ibz_H = IrreducibleKpoints(kstencil.kgrid, H, kpts_fbz)
     (; fbz2ibz) = sc.kpoint_stars
     ig2jh = _littlegroup_positions(bloch)
@@ -147,4 +149,217 @@ function _subgroup_symops(G::AbstractVector{SymOp}, igs::AbstractVector{Int}, sp
         SymOp(op.comment, op.W, op.v, op.Wk, op.time_reversal, op.u, new_index[op.ig], new_index[op.ig_inv])
             for op in G[igs]
     ]
+end
+
+function _multiplet_ranges(v::AbstractVector{Float64}; atol::Real = 1.0e-5)
+    n = length(v)
+    n == 0 && return UnitRange{Int}[]
+    ranges = UnitRange{Int}[]
+    s = 1
+    for i in 2:n
+        if abs(v[i] - v[i - 1]) > atol
+            push!(ranges, s:(i - 1))
+            s = i
+        end
+    end
+    push!(ranges, s:n)
+    return ranges
+end
+
+"""
+    invariant_subgroup_indices(model::Model, sc::SymmetryConstraint; atol::Real = 1e-7) -> Vector{Int}
+
+Indices `igs ⊆ 1:n_symmetry_operations(sc)` of the symmetry operations of `sc` that preserve
+`model.crystal`, `model.kneighbors.kstencil`, `model.eigenvalues`, and `model.overlaps`
+(in both primal values and any `ForwardDiff.Dual` partials) within tolerance `atol`.
+Pass `check_derivatives = false` to inspect primal values only.
+"""
+function invariant_subgroup_indices(
+        model::Model,
+        sc::SymmetryConstraint;
+        atol::Real = 1.0e-7,
+        check_derivatives::Bool = true,
+    )
+    n_kpoints(model) == n_kpoints_fbz(sc) ||
+        error("model must live on the full mesh of the symmetry constraint")
+    kpts0 = [Vec3{Float64}(_primal_real.(k)) for k in kpoints(model)]
+    isapprox(kpts0, sc.kpoint_stars.kpoints_fbz) ||
+        error("model and symmetry constraint have different kpoints")
+
+    G = symmetry_operations(sc)
+    spinors = isspinor(sc)
+    id_ig = _identity_index(G)
+
+    pnorm(A) = isempty(A) ? 0.0 : maximum(x -> abs(Float64(_primal_real(x))), A)
+    dnorm(A) = (!check_derivatives || isempty(A)) ? 0.0 :
+        maximum(x -> Float64(_derivative_norm(x)), A)
+    function rdef(x, s0, sd)
+        d0 = abs(Float64(_primal_real(x))) / s0
+        dd = (check_derivatives && sd > 0.0) ? Float64(_derivative_norm(x)) / sd : 0.0
+        return max(d0, dd)
+    end
+
+    metric = model.crystal.lattice' * model.crystal.lattice
+    sc_g0 = max(1.0, pnorm(metric))
+    sc_dg = dnorm(metric)
+
+    pos = model.crystal.atom_positions
+    nums = model.crystal.atom_numbers
+    labs = model.crystal.atom_labels
+    sc_dpos = isempty(pos) ? 0.0 : maximum(dnorm, pos)
+
+    bvecs_frac = [Vec3{Float64}(_primal_real.(b)) for b in bvectors(model; fractional = true)]
+    wb = model.kneighbors.kstencil.bweights
+    sc_w0 = max(1.0, pnorm(wb))
+    sc_dw = dnorm(wb)
+
+    E = model.eigenvalues
+    E0 = Float64.(_primal_real.(E))
+    sc_E0 = max(1.0, maximum(abs, E0; init = 0.0))
+    sc_dE = dnorm(E)
+    mults_k = [_multiplet_ranges(view(E0, :, ik)) for ik in axes(E0, 2)]
+
+    M = model.overlaps
+    M0 = [ComplexF64(_primal_real(real(z)), _primal_real(imag(z))) for z in M]
+    sc_M0 = max(1.0, maximum(abs, M0; init = 0.0))
+    sc_dM = check_derivatives ? maximum(
+        z -> hypot(Float64(_derivative_norm(real(z))), Float64(_derivative_norm(imag(z)))),
+        M;
+        init = 0.0,
+    ) : 0.0
+
+    (; fbz2ibz, kpoints_ibz) = sc.kpoint_stars
+    ig2jh = _littlegroup_positions(sc.bloch_symmetry)
+    cov_bands = sc.projector.covariant_bands
+    ks_model = model.kneighbors.kstencil
+    ks0 = KSpaceStencil{Float64}(
+        Mat3{Float64}(_primal_real.(ks_model.recip_lattice)),
+        kgrid(model),
+        [Vec3{Float64}(_primal_real.(b)) for b in ks_model.bvectors],
+        Float64.(_primal_real.(wb)),
+    )
+    kn0 = KpointNeighbors(ks0, kpts0)
+    herm_noise = overlap_hermiticity_residual(
+        M0, kn0; bands = [cov_bands[fbz2ibz[ik][1]] for ik in eachindex(kpts0)]
+    )
+    rep_noise = maximum(
+        (
+            let cv = findall(cov_bands[iki])
+                isempty(cv) ? 0.0 : opnorm(d[cv, cv]' * d[cv, cv] - I)
+            end for (iki, ds) in enumerate(sc.bloch_symmetry.littlegroup_d) for d in ds
+        );
+        init = 0.0,
+    )
+    atol_M0 = max(Float64(atol), 10 * max(herm_noise, rep_noise) / sc_M0)
+
+    grid = kgrid(model)
+    actions = _mesh_actions(grid, G)
+    k_xyz, xyz_k = kpoint_mappings(kpts0, grid)
+
+    defects = map(eachindex(G)) do ig
+        ig == id_ig && return 0.0
+        op = G[ig]
+        W_mat = Mat3{Int}(op.W)
+        dg = W_mat' * metric * W_mat - metric
+        def = maximum(x -> rdef(x, sc_g0, sc_dg), dg)
+        def <= atol || return Inf
+
+        for ia in eachindex(pos)
+            rp = op.W * pos[ia] + op.v
+            best = Inf
+            for ja in eachindex(pos)
+                (nums[ja] == nums[ia] && labs[ja] == labs[ia]) || continue
+                rem_p = (rp - pos[ja]) - round.(Int, _primal_real.(rp - pos[ja]))
+                best = min(best, maximum(x -> rdef(x, 1.0, sc_dpos), rem_p))
+            end
+            def = max(def, best)
+            def <= atol || return Inf
+        end
+
+        perm_b = [
+            findfirst(x -> isapprox(x, rotate_kpoint(bf, op); atol = 1.0e-6), bvecs_frac)
+                for bf in bvecs_frac
+        ]
+        any(isnothing, perm_b) && return Inf
+        for ib in eachindex(wb)
+            def = max(def, rdef(wb[perm_b[ib]::Int] - wb[ib], sc_w0, sc_dw))
+            def <= atol || return Inf
+        end
+
+        kmap = [xyz_k[(mod.(actions[ig] * (k_xyz[ik] .- 1), grid) .+ 1)...] for ik in eachindex(kpts0)]
+        for ik in eachindex(kpts0)
+            ik2 = kmap[ik]
+            def = max(def, norm(view(E0, :, ik2) - view(E0, :, ik), Inf) / sc_E0)
+            def <= atol || return Inf
+            if check_derivatives && sc_dE > 0.0
+                for mr in mults_k[ik]
+                    dsum = sum(E[b, ik2] - E[b, ik] for b in mr) / length(mr)
+                    def = max(def, Float64(_derivative_norm(dsum)) / sc_dE)
+                    def <= atol || return Inf
+                end
+            end
+        end
+
+        B_k = Vector{Matrix{ComplexF64}}(undef, length(kpts0))
+        for ik in eachindex(kpts0)
+            iki, ig_k = fbz2ibz[ik]
+            ig_k2 = fbz2ibz[kmap[ik]][2]
+            ih, factor, T_lat = compose_symops(spinors, G, [ig_k2, ig, ig_k], [true, false, false])
+            jh = ig2jh[iki][ih]
+            jh == 0 && return Inf
+            phase_tr = _kconj(cispi(-2 * dot(kpoints_ibz[iki], T_lat)), G[ih].time_reversal)
+            d_mat = sc.bloch_symmetry.littlegroup_d[iki][jh]
+            B_k[ik] = _kconj(factor * phase_tr * d_mat, G[ig_k2].time_reversal)
+        end
+
+        @inbounds for ik in eachindex(kpts0)
+            ik2 = kmap[ik]
+            rows = findall(cov_bands[fbz2ibz[ik][1]])
+            for ib in eachindex(bvecs_frac)
+                ib2 = perm_b[ib]::Int
+                ikpb = model.kneighbors.kpb_k[ib, ik]
+                cols = findall(cov_bands[fbz2ibz[ikpb][1]])
+                Mp = cispi(-2 * dot(bvecs_frac[ib2], op.v)) .*
+                    (B_k[ik] * _kconj(view(M, :, :, ib, ik), op.time_reversal) * B_k[ikpb]')
+                Mt = view(M, :, :, ib2, ik2)
+                for c_i in cols, r_i in rows
+                    dz = Mp[r_i, c_i] - Mt[r_i, c_i]
+                    e0 = hypot(
+                        Float64(_primal_real(real(dz))),
+                        Float64(_primal_real(imag(dz))),
+                    ) / sc_M0
+                    ed = (check_derivatives && sc_dM > 0.0) ? hypot(
+                        Float64(_derivative_norm(real(dz))),
+                        Float64(_derivative_norm(imag(dz))),
+                    ) / sc_dM : 0.0
+                    (e0 <= atol_M0 && ed <= atol) || return Inf
+                    def = max(def, min(e0, Float64(atol)), ed)
+                end
+            end
+        end
+        return def
+    end
+
+    igs = findall(<=(atol), defects)
+    changed = true
+    while changed
+        changed = false
+        for ig in copy(igs)
+            if !(G[ig].ig_inv in igs)
+                filter!(!=(ig), igs)
+                changed = true
+            end
+        end
+        for a in copy(igs), b in copy(igs)
+            (a in igs && b in igs) || continue
+            ih, _, _ = compose_symops(spinors, G, [a, b], [false, false])
+            if !(ih in igs)
+                drop = defects[a] >= defects[b] ? a : b
+                filter!(!=(drop), igs)
+                changed = true
+                break
+            end
+        end
+    end
+    return sort!(igs)
 end

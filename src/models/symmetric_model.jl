@@ -142,21 +142,124 @@ function SymmetricModel(
     )
 end
 
+_primal_symmetric_model(sm::SymmetricModel) = sm
+
 # restriction of a full-mesh model to the IBZ: the constraint pins the operation of
 # each star representative to the identity, so the IBZ data are index slices
-function SymmetricModel(model::Model, constraint::SymmetryConstraint)
+function _restrict_model_to_subgroup(
+        model::Model{T}, sc::SymmetryConstraint, igs::AbstractVector{Int};
+        kstencil::KSpaceStencil{Float64} = sc.neighbor_stars.kstencil, atol_degeneracy::Real = 1.0e-4,
+    ) where {T <: Real}
+    E0 = Float64.(_primal_real.(model.eigenvalues))
+    ks = model.kneighbors.kstencil
+    sc_H0 = SymmetryConstraint(sc, igs; eigenvalues = E0, atol_degeneracy, kstencil)
+    V = _subgroup_band_rotations(sc, sc_H0, igs)
+    sc_HT = (T === Float64 && ks === sc_H0.neighbor_stars.kstencil) ? sc_H0 :
+        _convert_constraint(T, sc_H0, ks)
+    iks = sc_H0.kpoint_stars.ibz2fbz
+    kpb_k = model.kneighbors.kpb_k
+    M = similar(model.overlaps, size(model.overlaps, 1), size(model.overlaps, 2), size(model.overlaps, 3), length(iks))
+    for (jki, ikf) in enumerate(iks), ibf in axes(M, 3)
+        mul!(
+            view(M, :, :, ibf, jki),
+            view(model.overlaps, :, :, ibf, ikf),
+            Matrix{Complex{T}}(V[kpb_k[ibf, ikf]]),
+        )
+    end
+    Mf = reconstruct_overlaps(M, sc_HT)
+    derived = _derived_links(sc_H0)
+    (; ikpb_fbz, minus_b) = sc_H0.neighbor_stars
+    for jki in axes(M, 4), ibf in axes(M, 3)
+        if derived[ibf, jki]
+            M[:, :, ibf, jki] .= view(Mf, :, :, minus_b[ibf], ikpb_fbz[ibf, jki])'
+        end
+    end
+    return SymmetricModel{T}(
+        model.crystal,
+        sc_HT,
+        M,
+        model.gauges[:, :, iks],
+        model.eigenvalues[:, iks],
+        model.frozen_states[:, iks],
+        model.included_states[:, iks],
+    )
+end
+
+function SymmetricModel(
+        model::Model{T},
+        constraint::SymmetryConstraint;
+        auto_subgroup::Union{Bool, Symbol} = :dual_only,
+        atol::Real = 1.0e-7,
+        atol_degeneracy::Real = 1.0e-4,
+    ) where {T <: Real}
+    auto_subgroup in (true, false, :dual_only) || throw(
+        ArgumentError("auto_subgroup must be true, false, or :dual_only, got $auto_subgroup")
+    )
     sc = constraint
     n_kpoints(model) == n_kpoints_fbz(sc) ||
         error("model must live on the full mesh of the symmetry constraint")
-    isapprox(kpoints(model), sc.kpoint_stars.kpoints_fbz) ||
+    kpts0 = [Vec3{Float64}(_primal_real.(k)) for k in kpoints(model)]
+    isapprox(kpts0, sc.kpoint_stars.kpoints_fbz) ||
         error("model and symmetry constraint have different kpoints")
-    isapprox(model.kneighbors.kstencil, sc.neighbor_stars.kstencil) || throw(
-        ArgumentError("the stencil is not the one the symmetry constraint was built on")
+
+    ks = model.kneighbors.kstencil
+    ks0 = KSpaceStencil{Float64}(
+        Mat3{Float64}(_primal_real.(ks.recip_lattice)),
+        ks.kgrid,
+        [Vec3{Float64}(_primal_real.(b)) for b in ks.bvectors],
+        Float64.(_primal_real.(ks.bweights)),
     )
-    iks = sc.kpoint_stars.ibz2fbz
-    return SymmetricModel(
-        model.crystal, sc, model.overlaps[:, :, :, iks], model.gauges[:, :, iks],
-        model.eigenvalues[:, iks], model.frozen_states[:, iks],
+    same_ks0 = n_bvectors(ks0) == n_bvectors(sc) && isapprox(ks0, sc.neighbor_stars.kstencil)
+    is_dual = typeof(_primal_real(zero(T))) !== T
+    allow_restrict = auto_subgroup === true || (auto_subgroup === :dual_only && is_dual)
+    if !same_ks0 && (!allow_restrict || (n_bvectors(ks0) == n_bvectors(sc) && isapprox(ks0.recip_lattice, sc.neighbor_stars.kstencil.recip_lattice)))
+        throw(ArgumentError("the stencil is not the one the symmetry constraint was built on"))
+    end
+    if auto_subgroup === false || (auto_subgroup === :dual_only && !is_dual)
+        igs0 = invariant_subgroup_indices(model, sc; atol, check_derivatives = false)
+        length(igs0) == n_symmetry_operations(sc) || throw(
+            ArgumentError(
+                "model violates $(n_symmetry_operations(sc) - length(igs0)) of the " *
+                    "$(n_symmetry_operations(sc)) operations in `constraint` " *
+                    "(pass `auto_subgroup = true` to restrict to the invariant subgroup)"
+            ),
+        )
+        igs = collect(1:n_symmetry_operations(sc))
+    elseif auto_subgroup === :dual_only
+        igs0 = invariant_subgroup_indices(model, sc; atol, check_derivatives = false)
+        length(igs0) == n_symmetry_operations(sc) || throw(
+            ArgumentError(
+                "primal model violates $(n_symmetry_operations(sc) - length(igs0)) of the " *
+                    "$(n_symmetry_operations(sc)) operations in `constraint` " *
+                    "(pass `auto_subgroup = true` to restrict primal models)"
+            ),
+        )
+        igs = invariant_subgroup_indices(model, sc; atol, check_derivatives = true)
+    else
+        igs = invariant_subgroup_indices(model, sc; atol, check_derivatives = true)
+    end
+
+    if length(igs) < n_symmetry_operations(sc)
+        return _restrict_model_to_subgroup(model, sc, igs; kstencil = ks0, atol_degeneracy)
+    end
+    E0 = Float64.(_primal_real.(model.eigenvalues))
+    sc_0 = same_ks0 ? sc : SymmetryConstraint(
+        KpointNeighbors(ks0, kpts0),
+        sc.bloch_symmetry,
+        sc.wannier_symmetry;
+        eig_ibz = E0[:, sc.kpoint_stars.ibz2fbz],
+        atol_degeneracy,
+    )
+    sc_T = (sc_0 isa SymmetryConstraint{T} && ks === sc_0.neighbor_stars.kstencil) ? sc_0 :
+        _convert_constraint(T, sc_0, ks)
+    iks = sc_0.kpoint_stars.ibz2fbz
+    return SymmetricModel{T}(
+        model.crystal,
+        sc_T,
+        model.overlaps[:, :, :, iks],
+        model.gauges[:, :, iks],
+        model.eigenvalues[:, iks],
+        model.frozen_states[:, iks],
         model.included_states[:, iks],
     )
 end
@@ -413,34 +516,5 @@ quantity of the gauge (spread, quartic energy) evaluates to the same value
 through either model.
 """
 function SymmetricModel(sm::SymmetricModel, operations::AbstractVector{<:Integer}; atol_degeneracy::Real = 1.0e-4)
-    model = Model(sm)
-    sc = sm.constraint
-    igs = sort(unique(Int.(operations)))
-    sc_H = SymmetryConstraint(sc, igs; eigenvalues = model.eigenvalues, atol_degeneracy)
-    # the ket of every sliced overlap is a state of the group's full-mesh band
-    # gauge; the subgroup reconstructs its own, which differ by V (header of
-    # src/symmetry/subgroup.jl)
-    V = _subgroup_band_rotations(sc, sc_H, igs)
-    (; ibz2fbz) = sc_H.kpoint_stars
-    kpb_fbz = sc.neighbor_stars.kpb_fbz
-    M = similar(model.overlaps, size(model.overlaps, 1), size(model.overlaps, 2), size(model.overlaps, 3), length(ibz2fbz))
-    for (jki, ikf) in enumerate(ibz2fbz), ibf in axes(M, 3)
-        mul!(view(M, :, :, ibf, jki), view(model.overlaps, :, :, ibf, ikf), V[kpb_fbz[ibf, ikf]])
-    end
-    # The two members of a Hermiticity 2-cycle of the subgroup are sliced from
-    # two different group reconstructions and agree only to the symmetry noise
-    # of the data; the factorized kernels derive one from the other
-    # (`_derived_links`), so make the pair exactly consistent: the derived
-    # member is the adjoint of its partner's reconstruction on the reverse link.
-    Mf = reconstruct_overlaps(M, sc_H)
-    derived = _derived_links(sc_H)
-    (; ikpb_fbz, minus_b) = sc_H.neighbor_stars
-    for jki in axes(M, 4), ibf in axes(M, 3)
-        derived[ibf, jki] || continue
-        M[:, :, ibf, jki] .= view(Mf, :, :, minus_b[ibf], ikpb_fbz[ibf, jki])'
-    end
-    return SymmetricModel(
-        model.crystal, sc_H, M, model.gauges[:, :, ibz2fbz], model.eigenvalues[:, ibz2fbz],
-        model.frozen_states[:, ibz2fbz], model.included_states[:, ibz2fbz],
-    )
+    return _restrict_model_to_subgroup(Model(sm), sm.constraint, sort(unique(Int.(operations))); atol_degeneracy)
 end

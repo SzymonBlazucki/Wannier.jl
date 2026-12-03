@@ -126,7 +126,7 @@ function _fg_fullmesh_core!(
     compute_MU_Mt!(ws.full, kneighbors, overlaps, ws.full.U)
 
     if G_ibz !== nothing
-        _omega_grad!(penalty, ws.full.GU, kneighbors, overlaps, ws.full)
+        _omega_grad!(penalty, ws.full.GU, kneighbors, overlaps, ws.full; U = ws.full.U)
         pullback_gauges!(G_ibz, ws.full.GU, sc)
     end
 
@@ -793,4 +793,32 @@ function _symmetric_part(
         )
     end
     return reconstruct_gauges(gi, sc)
+end
+
+function _convert_constraint(
+        ::Type{T}, sc::SymmetryConstraint,
+        ks::KSpaceStencil{T} = KSpaceStencil{T}(
+            Mat3{T}(_primal_real.(sc.neighbor_stars.kstencil.recip_lattice)),
+            sc.neighbor_stars.kstencil.kgrid,
+            [Vec3{T}(_primal_real.(b)) for b in sc.neighbor_stars.kstencil.bvectors],
+            T.(_primal_real.(sc.neighbor_stars.kstencil.bweights)),
+        ),
+    ) where {T <: Real}
+    CT = Complex{T}
+    cc(z) = CT(T(_primal_real(real(z))), T(_primal_real(imag(z))))
+    cv(v) = Vec3{T}(_primal_real.(v))
+    sp_c(A) = SparseMatrixCSC(size(A, 1), size(A, 2), copy(A.colptr), copy(rowvals(A)), cc.(nonzeros(A)))
+    bs, ws, st, ns, pr = sc.bloch_symmetry, sc.wannier_symmetry, sc.kpoint_stars, sc.neighbor_stars, sc.projector
+    return SymmetryConstraint{T}(
+        BlochSymmetry{T}(bs.symops, bs.spinors, cv.(bs.kpoints_ibz), bs.littlegroup_ops, [[cc.(d) for d in ds] for ds in bs.littlegroup_d]),
+        WannierSymmetry{T}(ws.symops, ws.spinors, ws.orbital_reps, cv.(ws.centers), ws.translations),
+        KpointStars{T}(cv.(st.kpoints_fbz), cv.(st.kpoints_ibz), st.fbz2ibz, st.ibz2fbz, st.members, st.trev),
+        NeighborStars{T}(ks, ns.ibi_of, ns.ikpb_fbz, ns.minus_b, ns.jh, cc.(ns.phase), ns.kpb_fbz),
+        CovarianceProjector{T}(
+            [[(sp_c(d), sp_c(L), tr) for (d, L, tr) in ent] for ent in pr.entries],
+            pr.covariant_bands, [[(idx, cc.(V)) for (idx, V) in subs] for subs in pr.covariant_subspaces], pr.iterations,
+        ),
+        KpointStarReps{T}([sp_c(L) for L in sc.kpoint_star_reps.Lmat]),
+        NeighborStarReps{T}(map(sp_c, sc.neighbor_star_reps.Rmat)),
+    )
 end

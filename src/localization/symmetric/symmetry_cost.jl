@@ -1,4 +1,4 @@
-export SymmetryCost, symmetry_cost
+export SymmetryCost, symmetry_cost, symmetric_hessian_extremes
 
 # The spread cost of symmetry at a covariant gauge of a `SymmetricModel`: how
 # much the spread would drop if the symmetry constraint were lifted, from the
@@ -117,6 +117,7 @@ function symmetry_cost(
     direction = breaking ./ (-force)
     xy = _xy_structure(frozen, n_wannier(model), included)
     trial(s) = spread(model, _xy_retract(U .+ s .* direction, frozen, xy)).Ω
+    max_step > 0 || throw(ArgumentError("max_step must be positive, got $max_step"))
     # halve the step from `max_step` until the spread has decreased and the
     # next smaller step is worse again, which brackets the minimum
     steps, values = T[], T[]
@@ -129,6 +130,7 @@ function symmetry_cost(
         values[ibest] < Ω && ibest < lastindex(values) && break
         s /= 2
     end
+    isempty(values) && return SymmetryCost{T}(Ω, force, residual, zero(T), zero(T))
     values[ibest] < Ω || return SymmetryCost{T}(Ω, force, residual, zero(T), zero(T))
     lo = ibest == lastindex(steps) ? zero(T) : steps[ibest + 1]
     hi = ibest == firstindex(steps) ? steps[ibest] : steps[ibest - 1]
@@ -136,4 +138,542 @@ function symmetry_cost(
     step, best = Optim.minimum(opt) < values[ibest] ?
         (Optim.minimizer(opt), Optim.minimum(opt)) : (steps[ibest], values[ibest])
     return SymmetryCost{T}(Ω, force, residual, Ω - best, step)
+end
+
+function _project_ibz_phases!(
+        Y::AbstractArray{Complex{T}, 3},
+        q::AbstractArray{<:Complex, 3},
+        weights::AbstractVector{T},
+        nk_fbz::Integer,
+        q_coeffs::Vector{Vector{T}};
+        tilde::Bool = false,
+    ) where {T <: Real}
+    isempty(q_coeffs) && return Y
+    nb, nw, nki = size(Y)
+    inv_rt = inv(sqrt(T(nk_fbz)))
+    for c in q_coeffs
+        ip = zero(T)
+        @inbounds for i in 1:nki
+            wi = tilde ? sqrt(weights[i]) : weights[i]
+            for n in 1:nw, b in 1:nb
+                ip += wi * c[n] * inv_rt * imag(conj(q[b, n, i]) * Y[b, n, i])
+            end
+        end
+        @inbounds for i in 1:nki
+            so = tilde ? sqrt(weights[i]) : one(T)
+            for n in 1:nw, b in 1:nb
+                Y[b, n, i] -= (im * ip * so * c[n] * inv_rt) * q[b, n, i]
+            end
+        end
+    end
+    return Y
+end
+
+function _ibz_tangent_context(
+        sm::SymmetricModel{T},
+        U_ibz::AbstractArray{Complex{T}, 3};
+        grassmann::Bool = false,
+    ) where {T <: Real}
+    sc = sm.constraint
+    nb, nw, nki, nk = n_bands(sc), n_wannier(sc), n_kpoints(sc), n_kpoints_fbz(sc)
+    covariant_ibz = reduce(hcat, sc.projector.covariant_bands)
+    included_ibz = sm.included_states .& covariant_ibz
+    weights = T[length(m) for m in sc.kpoint_stars.members]
+    sqrt_w = sqrt.(weights)
+    inv_sqrt_w = inv.(sqrt_w)
+
+    function psym_ibz!(out, x)
+        project_mfroz_rgrad!(out, x, U_ibz, sm.frozen_states, included_ibz)
+        project_covariant!(out, sc)
+        return project_mfroz_rgrad!(out, out, U_ibz, sm.frozen_states, included_ibz)
+    end
+
+    wdot(A, B) = sum(
+        (weights[i] * real(dot(view(A, :, :, i), view(B, :, :, i))) for i in 1:nki);
+        init = zero(T),
+    )
+
+    q_coeffs = Vector{T}[]
+    q_ibz = Array{Complex{T}, 3}[]
+    if !grassmann && nw > 0
+        es_i = [zeros(Complex{T}, nb, nw, nki) for _ in 1:nw]
+        M_ni = zeros(Complex{T}, nw, nw)
+        for n in 1:nw, i in 1:nki
+            fill!(M_ni, zero(Complex{T}))
+            fac = im / (weights[i] * sqrt(T(nk)))
+            for ikf in sc.kpoint_stars.members[i]
+                L = sc.kpoint_star_reps.Lmat[ikf]
+                sgn = sc.kpoint_stars.trev[ikf] ? -fac : fac
+                for a in nzrange(L, n), b in nzrange(L, n)
+                    M_ni[rowvals(L)[a], rowvals(L)[b]] += sgn * nonzeros(L)[a] * conj(nonzeros(L)[b])
+                end
+            end
+            mul!(view(es_i[n], :, :, i), view(U_ibz, :, :, i), M_ni)
+        end
+        ps_i = [psym_ibz!(similar(U_ibz), es_i[n]) for n in 1:nw]
+        G_mat = [0.5 * Float64(wdot(es_i[n], ps_i[m]) + wdot(es_i[m], ps_i[n])) for n in 1:nw, m in 1:nw]
+        F_S = eigen(Symmetric(G_mat))
+        for (idx, val) in enumerate(F_S.values)
+            val > 1.0 - 1.0e-10 || continue
+            c = T.(F_S.vectors[:, idx])
+            q = sum(c[n] .* ps_i[n] for n in 1:nw)
+            for _ in 1:2, qb in q_ibz
+                q .-= wdot(qb, q) .* qb
+            end
+            nrm = sqrt(wdot(q, q))
+            if nrm > 1.0e-10
+                push!(q_coeffs, c ./ nrm)
+                push!(q_ibz, q ./ nrm)
+            end
+        end
+    end
+
+    d_sym_raw = sum(1:nki; init = 0) do iki
+        Uk = view(U_ibz, :, :, iki)
+        P_B = Matrix{Complex{T}}(Diagonal(Complex{T}.(view(included_ibz, :, iki)))) - Uk * Uk'
+        P_W = Matrix{Complex{T}}(I, nw, nw)
+        fk = findall(view(sm.frozen_states, :, iki))
+        if !isempty(fk)
+            Xf = Uk[fk, :]'
+            P_W .-= Xf * Xf'
+        end
+        ent = sc.projector.entries[iki]
+        acc = sum(ent) do (d_op, L_op, tr_op)
+            Lm = Matrix(L_op)
+            if grassmann
+                return tr_op ? zero(T) : 2 * real(tr(P_B * d_op) * tr(Lm * P_W))
+            else
+                return tr_op ? -real(tr(Lm * conj.(Lm))) :
+                    abs2(tr(Lm)) + 2 * real(tr(P_B * d_op) * tr(Lm * P_W))
+            end
+        end
+        # Note: for antiunitary little-group elements in Grassmann horizontal space,
+        # count real dimension directly via trace of real linear action if antiunitary present
+        if grassmann && any(e -> e[3], ent)
+            # Exact real trace of psym_ibz! at kpoint iki without allocating a dense (2*nb*nw)^2 matrix
+            d_loc = 2 * nb * nw
+            tr_acc = 0.0
+            buf_in = zeros(Complex{T}, nb, nw, nki)
+            buf_out = zeros(Complex{T}, nb, nw, nki)
+            for col in 1:d_loc
+                fill!(buf_in, zero(Complex{T}))
+                idx_c = (col + 1) ÷ 2
+                is_im = iseven(col)
+                b_i = mod1(idx_c, nb)
+                n_i = (idx_c - 1) ÷ nb + 1
+                buf_in[b_i, n_i, iki] = is_im ? Complex{T}(0, 1) : Complex{T}(1, 0)
+                psym_ibz!(buf_out, buf_in)
+                z = buf_out[b_i, n_i, iki]
+                tr_acc += Float64(is_im ? imag(z) : real(z))
+            end
+            return round(Int, tr_acc)
+        end
+        return round(Int, acc / length(ent))
+    end
+    dim_sym = max(0, d_sym_raw - length(q_coeffs))
+
+    function proj_ibz!(x)
+        psym_ibz!(x, x)
+        return grassmann ? x : _project_ibz_phases!(x, U_ibz, weights, nk, q_coeffs)
+    end
+    function proj_tilde!(xt)
+        @inbounds for i in 1:nki
+            view(xt, :, :, i) ./= sqrt_w[i]
+        end
+        psym_ibz!(xt, xt)
+        @inbounds for i in 1:nki
+            view(xt, :, :, i) .*= sqrt_w[i]
+        end
+        return grassmann ? xt : _project_ibz_phases!(xt, U_ibz, weights, nk, q_coeffs; tilde = true)
+    end
+
+    return (;
+        included_ibz,
+        covariant_ibz,
+        weights,
+        sqrt_w,
+        inv_sqrt_w,
+        nk_fbz = nk,
+        dim_sym,
+        grassmann,
+        q_coeffs,
+        psym_ibz!,
+        proj_ibz!,
+        proj_tilde!,
+    )
+end
+
+struct _IBZBlockPreconditioner{T <: Real}
+    lap::LaplacianPreconditioner{T}
+    filter_Z::Array{T, 3}
+    T_frame::Array{Complex{T}, 3}
+    sc::SymmetryConstraint{T}
+    U_ref::Array{Complex{T}, 3}
+    weights::Vector{T}
+    sqrt_w::Vector{T}
+    Z_ibz::Array{Complex{T}, 3}
+    Z_fbz::Array{Complex{T}, 3}
+    Z_tmp::Array{Complex{T}, 3}
+    tilde::Bool
+    grassmann::Bool
+end
+
+function _IBZBlockPreconditioner(
+        sm::SymmetricModel{T},
+        U_ibz::AbstractArray{Complex{T}, 3},
+        alpha::Real;
+        tilde::Bool = false,
+        grassmann::Bool = false,
+    ) where {T <: Real}
+    sc = sm.constraint
+    α = max(T(alpha), T(1.0e-6))
+    grid = kgrid(sm)
+    lat = real_lattice(sm)
+    flt = [
+        1 + sum(abs2, lat * [idx[d] - 1 > grid[d] ÷ 2 ? idx[d] - 1 - grid[d] : idx[d] - 1 for d in 1:3]) / α
+            for idx in CartesianIndices(Tuple(grid))
+    ]
+    lap = LaplacianPreconditioner{T}(flt, vec(kpoint_mappings(sc.kpoint_stars.kpoints_fbz, grid)[2]))
+    w = T[length(m) for m in sc.kpoint_stars.members]
+    nb, nw, nki, nkf = n_bands(sc), n_wannier(sc), n_kpoints(sc), n_kpoints_fbz(sc)
+    CT = Complex{T}
+    if nb > nw
+        model_fbz = Model(sm)
+        filter_Z = _stencil_laplacian_filter(model_fbz, α)
+        T_frame = _build_bloch_transport_frame(model_fbz)
+    else
+        filter_Z = ones(T, Tuple(grid)...)
+        T_frame = Array{CT, 3}(undef, 0, 0, 0)
+    end
+    return _IBZBlockPreconditioner{T}(
+        lap, filter_Z, T_frame, sc, Array{CT, 3}(U_ibz), w, sqrt.(w),
+        zeros(CT, nb, nw, nki), zeros(CT, nb, nw, nkf), zeros(CT, nb, nw, nkf),
+        tilde, grassmann,
+    )
+end
+
+function _apply_ibz_precond!(
+        out::AbstractArray{Complex{T}, 3},
+        P::_IBZBlockPreconditioner{T},
+        U_ibz::AbstractArray{Complex{T}, 3},
+        V_ibz::AbstractArray{Complex{T}, 3},
+    ) where {T <: Real}
+    CT = Complex{T}
+    sc = P.sc
+    nb, nw, nki, nkf = n_bands(sc), n_wannier(sc), n_kpoints(sc), n_kpoints_fbz(sc)
+    W_ibz = zeros(CT, nw, nw, nki)
+    @inbounds for i in axes(U_ibz, 3)
+        Ui = view(U_ibz, :, :, i)
+        Vi = view(V_ibz, :, :, i)
+        Wi = view(W_ibz, :, :, i)
+        zi = view(P.Z_ibz, :, :, i)
+        mul!(Wi, Ui', Vi)
+        copyto!(zi, Vi)
+        mul!(zi, Ui, Wi, -one(CT), one(CT))
+        for b in 1:nw, a in 1:nw
+            Wi[a, b] = T(0.5) * (Wi[a, b] - conj(Wi[b, a]))
+        end
+    end
+    if nb > nw
+        reconstruct_gauges!(P.Z_fbz, P.Z_ibz, sc)
+        @inbounds for ikf in 1:nkf
+            mul!(view(P.Z_tmp, :, :, ikf), view(P.T_frame, :, :, ikf)', view(P.Z_fbz, :, :, ikf))
+        end
+        _apply_mesh_filter!(P.Z_fbz, P.filter_Z, P.lap.kperm, P.Z_tmp)
+        @inbounds for ikf in 1:nkf
+            mul!(view(P.Z_tmp, :, :, ikf), view(P.T_frame, :, :, ikf), view(P.Z_fbz, :, :, ikf))
+        end
+        pullback_gauges!(out, P.Z_tmp, sc)
+        @inbounds for i in 1:nki
+            oi = view(out, :, :, i)
+            oi ./= P.weights[i]
+            Ui = view(U_ibz, :, :, i)
+            # Re-project orthogonal to U_ibz so Z_out ⊥ U_ibz
+            UtO = Ui' * oi
+            mul!(oi, Ui, UtO, -one(CT), one(CT))
+        end
+    else
+        fill!(out, zero(CT))
+    end
+    P.grassmann && return out
+    (; fbz2ibz, members, trev) = sc.kpoint_stars
+    (; Lmat) = sc.kpoint_star_reps
+    W_fbz = zeros(CT, nw, nw, nkf)
+    W_out = zeros(CT, nw, nw, nkf)
+    @inbounds for ikf in eachindex(fbz2ibz)
+        L = Lmat[ikf]
+        W_fbz[:, :, ikf] .= _kconj(L' * view(W_ibz, :, :, fbz2ibz[ikf][1]) * L, trev[ikf])
+    end
+    ldiv!(W_out, P.lap, W_fbz)
+    @inbounds for i in axes(U_ibz, 3)
+        Wi = fill!(view(W_ibz, :, :, i), zero(CT))
+        for ikf in members[i]
+            L = Lmat[ikf]
+            Wi .+= L * _kconj(view(W_out, :, :, ikf), trev[ikf]) * L'
+        end
+        Wi ./= P.weights[i]
+        Wi .= T(0.5) .* (Wi .- Wi')
+        mul!(view(out, :, :, i), view(U_ibz, :, :, i), Wi, one(CT), one(CT))
+    end
+    return out
+end
+
+function LinearAlgebra.ldiv!(
+        out::AbstractArray{Complex{T}, 3},
+        P::_IBZBlockPreconditioner{T},
+        V::AbstractArray{Complex{T}, 3},
+    ) where {T <: Real}
+    P.tilde || return _apply_ibz_precond!(out, P, P.U_ref, V)
+    V_buf = similar(V)
+    @inbounds for i in axes(V, 3)
+        view(V_buf, :, :, i) .= view(V, :, :, i) ./ P.sqrt_w[i]
+    end
+    _apply_ibz_precond!(out, P, P.U_ref, V_buf)
+    @inbounds for i in axes(out, 3)
+        view(out, :, :, i) .*= P.sqrt_w[i]
+    end
+    return out
+end
+
+function _symmetric_tangent_projectors(
+        sm::SymmetricModel{T},
+        U_ibz::AbstractArray{Complex{T}, 3};
+        grassmann::Bool = false,
+    ) where {T <: Real}
+    sc = sm.constraint
+    ictx = _ibz_tangent_context(sm, U_ibz; grassmann)
+    (; included_ibz, covariant_ibz, dim_sym, q_coeffs) = ictx
+    nb, nw, nk = n_bands(sc), n_wannier(sc), n_kpoints_fbz(sc)
+    U = reconstruct_gauges(U_ibz, sc)
+    model_base = Model(sm)
+    frozen = model_base.frozen_states
+    included = model_base.included_states .& covariant_ibz[:, [first(p) for p in sc.kpoint_stars.fbz2ibz]]
+    model_adm = Model(model_base; gauges = U, included_states = included)
+
+    function p_adm!(out, x)
+        return project_mfroz_rgrad!(out, x, U, frozen, included)
+    end
+
+    function psym(x)
+        g_adm = p_adm!(similar(U), x)
+        s = _symmetric_part(g_adm, U_ibz, sc, sm.frozen_states, included_ibz)
+        return s
+    end
+
+    inv_rt_nk = inv(sqrt(T(nk)))
+    q_basis = [
+        reconstruct_gauges((im * inv_rt_nk) .* (U_ibz .* reshape(c, 1, nw, 1)), sc)
+            for c in q_coeffs
+    ]
+    u_basis = Array{Complex{T}, 3}[]
+    if !grassmann
+        for n in 1:nw
+            en = zeros(Complex{T}, nb, nw, nk)
+            en[:, n, :] .= (im * inv_rt_nk) .* view(U, :, n, :)
+            u = project_mfroz_rgrad!(similar(U), en, U, frozen, included) .- psym(en)
+            for _ in 1:2, ub in u_basis
+                u .-= real(dot(ub, u)) .* ub
+            end
+            nrm = sqrt(real(dot(u, u)))
+            nrm > 1.0e-10 && push!(u_basis, u ./ nrm)
+        end
+    end
+
+    function proj_sym!(x)
+        copyto!(x, psym(x))
+        for qb in q_basis
+            x .-= real(dot(qb, x)) .* qb
+        end
+        return x
+    end
+    function proj_perp!(x)
+        s = psym(x)
+        p_adm!(x, x)
+        x .-= s
+        for ub in u_basis
+            x .-= real(dot(ub, x)) .* ub
+        end
+        return x
+    end
+
+    ref_obj = MarzariVanderbilt()
+    dim_tot = _horizontal_dimension(model_adm, U, ref_obj)
+    return (;
+        model_adm,
+        U,
+        included_ibz,
+        frozen,
+        included,
+        dim_sym,
+        dim_perp = max(0, dim_tot - dim_sym),
+        q_coeffs,
+        proj_sym!,
+        proj_perp!,
+        proj_sym_ibz! = ictx.proj_ibz!,
+    )
+end
+
+function _ibz_sym_hessian_extremes(
+        hvp_ws,
+        sm::SymmetricModel{T},
+        ictx,
+        obj::Objective,
+        U_ibz::AbstractArray{Complex{T}, 3};
+        iterations::Integer = 64,
+        rng::AbstractRNG = Random.default_rng(),
+        eigenvector::Bool = false,
+        early_exit_negative_rtol::Union{Nothing, Real} = nothing,
+        ibz_eigenvector::Bool = false,
+    ) where {T <: Real}
+    x_buf = similar(U_ibz)
+    y_buf = similar(U_ibz)
+    function hvp_tilde!(out, xt)
+        @inbounds for i in axes(xt, 3)
+            view(x_buf, :, :, i) .= view(xt, :, :, i) .* ictx.inv_sqrt_w[i]
+        end
+        _riemannian_hvp_ibz!(y_buf, hvp_ws, sm, obj, U_ibz, x_buf)
+        @inbounds for i in axes(out, 3)
+            view(out, :, :, i) .= view(y_buf, :, :, i) .* ictx.sqrt_w[i]
+        end
+        return ictx.proj_tilde!(out)
+    end
+    res = _subspace_hessian_extremes(
+        hvp_tilde!,
+        ictx.proj_tilde!,
+        ictx.dim_sym,
+        size(U_ibz),
+        T;
+        iterations,
+        rng,
+        eigenvector,
+        early_exit_negative_rtol,
+    )
+    (eigenvector && ictx.dim_sym > 0 && iterations > 0) || return res
+    v_ibz = similar(U_ibz)
+    @inbounds for i in axes(v_ibz, 3)
+        view(v_ibz, :, :, i) .= view(res.v_min, :, :, i) .* ictx.inv_sqrt_w[i]
+    end
+    v_out = ibz_eigenvector ? v_ibz : reconstruct_gauges(v_ibz, sm.constraint)
+    return (; res.λ_min, res.λ_max, v_min = v_out, res.residual)
+end
+
+"""
+    symmetric_hessian_extremes(sm::SymmetricModel, obj = default_objective(sm), U_ibz = _initial_U_ibz(sm);
+                               iterations = 64, rng = Random.Xoshiro(0x5eed), eigenvector = false)
+
+Lanczos extreme eigenvalues of the Riemannian Hessian of `obj` at `U_ibz` on the covariant horizontal
+tangent space ``\\mathcal{H}^G`` (`λ_min_sym`, `λ_max_sym`, `dim_sym`) and on the physical symmetry-breaking
+complement ``(T_U\\mathcal{M}^G + \\mathcal{V}_0)^\\perp \\cap T_U\\mathcal{M}_{\\mathrm{adm}}`` (`λ_min_perp`, `λ_max_perp`, `dim_perp`).
+
+Note: For monomial Wannier representations (``f_{\\mathrm{sb}} = 0``), the full-mesh Hessian is
+block-diagonal across ``\\mathcal{H}^G \\oplus \\mathcal{H}^\\perp`` so `min(λ_min_sym, λ_min_perp)`
+certifies full-mesh local minimality. For non-monomial representations (where `MarzariVanderbilt`
+breaks ``G``-invariance and ``H_{G\\perp} \\neq 0``), check [`gauge_hessian_extremes`](@ref) on
+the full mesh as well.
+"""
+function symmetric_hessian_extremes(
+        sm::SymmetricModel{T},
+        obj::Objective = default_objective(sm),
+        U_ibz::AbstractArray{<:Complex, 3} = _initial_U_ibz(sm);
+        iterations::Integer = 64,
+        rng::AbstractRNG = Random.Xoshiro(0x5eed),
+        eigenvector::Bool = false,
+    ) where {T <: Real}
+    U_i = Array{Complex{T}, 3}(U_ibz)
+    gr = _is_grassmann(obj)
+    ictx = _ibz_tangent_context(sm, U_i; grassmann = gr)
+    hvp_ws_ibz = _build_hvp_workspace(sm, obj, U_i)
+    r_sym = _ibz_sym_hessian_extremes(hvp_ws_ibz, sm, ictx, obj, U_i; iterations, rng, eigenvector)
+    ctx = _symmetric_tangent_projectors(sm, U_i; grassmann = gr)
+    hvp_ws_perp = _build_hvp_workspace(ctx.model_adm, obj, ctx.U)
+    hvp_perp!(out, x) = _riemannian_hvp_stiefel!(out, hvp_ws_perp, ctx.model_adm, obj, ctx.U, x; horizontal = false)
+    r_perp = _subspace_hessian_extremes(
+        hvp_perp!, ctx.proj_perp!, ctx.dim_perp, size(ctx.U), T; iterations, rng, eigenvector
+    )
+    λ_min_sym, λ_max_sym, v_min_sym = eigenvector ? (r_sym.λ_min, r_sym.λ_max, r_sym.v_min) : (r_sym..., nothing)
+    λ_min_perp, λ_max_perp, v_min_perp = eigenvector ? (r_perp.λ_min, r_perp.λ_max, r_perp.v_min) : (r_perp..., nothing)
+    return (;
+        λ_min_sym,
+        λ_max_sym,
+        λ_min_perp,
+        λ_max_perp,
+        dim_sym = ictx.dim_sym,
+        dim_perp = ctx.dim_perp,
+        v_min_sym,
+        v_min_perp,
+    )
+end
+
+function _check_symmetric_minimum_curvature(
+        hvp_ws,
+        sm::SymmetricModel{T},
+        ictx,
+        obj::Objective,
+        U_ibz::AbstractArray{Complex{T}, 3};
+        check_minimum::Bool = true,
+        minimum_rtol::Real = 1.0e-8,
+        minimum_iterations::Integer = DEFAULT_IFT_MINIMUM_ITERATIONS,
+        on_failure::Symbol = :error,
+    ) where {T <: Real}
+    _check_ift_on_failure(on_failure)
+    (check_minimum && ictx.dim_sym > 0) || return false
+    λ_min, λ_max = _ibz_sym_hessian_extremes(
+        hvp_ws,
+        sm,
+        ictx,
+        obj,
+        U_ibz;
+        iterations = minimum_iterations,
+        rng = Random.Xoshiro(0x5eed),
+        eigenvector = false,
+        early_exit_negative_rtol = minimum_rtol,
+    )
+    return _check_extremes_curvature(λ_min, λ_max, minimum_rtol, on_failure)
+end
+
+"""
+    localize(model::Model, constraint::SymmetryConstraint, [obj], [solver]; auto_subgroup = :dual_only, kwargs...)
+
+Covariantly localize `model` under `constraint` on the irreducible Brillouin zone and
+reconstruct the full-mesh gauge `U_fbz`. Supports both forward-mode (`ForwardDiff.Dual`,
+including automatic ``G \\to G_\\theta`` subgroup reduction) and reverse-mode
+(`ChainRulesCore.rrule`, solving full-mesh horizontal sensitivity across all symmetry-lowering
+sectors and enforcing the full-mesh Palais minimum-curvature guard).
+"""
+function localize(
+        model::Model,
+        constraint::SymmetryConstraint,
+        obj::Objective = default_objective(model);
+        auto_subgroup::Union{Bool, Symbol} = :dual_only,
+        atol_symmetry::Real = 1.0e-7,
+        atol_degeneracy::Real = 1.0e-4,
+        kwargs...,
+    )
+    sm = SymmetricModel(model, constraint; auto_subgroup, atol = atol_symmetry, atol_degeneracy)
+    U_ibz = localize(sm, obj; kwargs...)
+    return reconstruct_gauges(U_ibz, sm.constraint)
+end
+
+function localize(
+        model::Model,
+        constraint::SymmetryConstraint,
+        solver::Solver;
+        kwargs...,
+    )
+    return localize(model, constraint, default_objective(model), solver; kwargs...)
+end
+
+function localize(
+        model::Model,
+        constraint::SymmetryConstraint,
+        obj::Objective,
+        solver::Solver;
+        auto_subgroup::Union{Bool, Symbol} = :dual_only,
+        atol_symmetry::Real = 1.0e-7,
+        atol_degeneracy::Real = 1.0e-4,
+        kwargs...,
+    )
+    sm = SymmetricModel(model, constraint; auto_subgroup, atol = atol_symmetry, atol_degeneracy)
+    U_ibz = localize(sm, obj, solver; kwargs...)
+    return reconstruct_gauges(U_ibz, sm.constraint)
 end
