@@ -100,7 +100,12 @@ function _allocate_observable_result(
         observable::BerryCurvature,
         n_kpts::Integer,
     )
-    T = typeof(real(zero(eltype(tb.operators.hamiltonian.coefficients))))
+    T_H = typeof(real(zero(eltype(tb.operators.hamiltonian.coefficients))))
+    T = if hasproperty(tb.operators, :berry_connection) && !isnothing(tb.operators.berry_connection)
+        promote_type(T_H, typeof(real(zero(eltype(tb.operators.berry_connection.coefficients)))))
+    else
+        T_H
+    end
     observable.formulation isa WYSV06BandResolved &&
         return Array{T}(undef, 3, 3, n_wannier(tb), n_kpts)
     return Array{T}(undef, 3, 3, n_kpts)
@@ -211,10 +216,13 @@ function _rotate_operator_component!(
     return destination
 end
 
+_primal_real(x::Real) = x
+
 function _prepare_berry_workspace!(
         workspace::_BerryCurvatureWorkspace,
         intermediates,
         ik::Integer,
+        degen_tol::Real = default_w90_berry_degen_tol(),
     )
     eigenvectors = view(intermediates.eigenvectors, :, :, ik)
     hamiltonian_gradient = intermediates.primitive_derivatives.hamiltonian
@@ -260,12 +268,13 @@ function _prepare_berry_workspace!(
     eigenvalues = view(intermediates.eigenvalues, :, ik)
     for component_index in 1:3
         for column in eachindex(eigenvalues), row in eachindex(eigenvalues)
-            workspace.gauge_derivative[row, column, component_index] = if row == column
-                zero(eltype(workspace.gauge_derivative))
-            else
-                workspace.hamiltonian_gradient[row, column, component_index] /
-                    (eigenvalues[column] - eigenvalues[row])
-            end
+            dE = eigenvalues[column] - eigenvalues[row]
+            workspace.gauge_derivative[row, column, component_index] =
+                if row == column || abs(_primal_real(dE)) <= degen_tol
+                    zero(eltype(workspace.gauge_derivative))
+                else
+                    workspace.hamiltonian_gradient[row, column, component_index] / dE
+                end
         end
     end
     return workspace
@@ -339,13 +348,14 @@ function _band_resolved_berry_curvature!(
         destination::AbstractArray{<:Real, 4},
         intermediates,
         workspace::_BerryCurvatureWorkspace,
+        degen_tol::Real = default_w90_berry_degen_tol(),
     )
     n_wann, n_kpts = size(intermediates.eigenvalues)
     size(destination) == (3, 3, n_wann, n_kpts) ||
         throw(DimensionMismatch("band-resolved Berry-curvature destination has the wrong shape"))
 
     for ik in 1:n_kpts
-        _prepare_berry_workspace!(workspace, intermediates, ik)
+        _prepare_berry_workspace!(workspace, intermediates, ik, degen_tol)
         A = workspace.connection
         D = workspace.gauge_derivative
         omega = workspace.curvature
@@ -398,7 +408,7 @@ function _occupied_berry_curvature!(
         throw(DimensionMismatch("Berry-curvature destination has the wrong shape"))
 
     for ik in 1:n_kpts
-        _prepare_berry_workspace!(workspace, intermediates, ik)
+        _prepare_berry_workspace!(workspace, intermediates, ik, observable.degen_tol)
         eigenvalues = view(intermediates.eigenvalues, :, ik)
         A = workspace.connection
         D = workspace.gauge_derivative
@@ -451,7 +461,7 @@ function _occupied_berry_curvature!(
         throw(DimensionMismatch("Berry-curvature destination has the wrong shape"))
 
     for ik in 1:n_kpts
-        _prepare_berry_workspace!(workspace, intermediates, ik)
+        _prepare_berry_workspace!(workspace, intermediates, ik, observable.degen_tol)
         _prepare_lvts_workspace!(workspace, observable, intermediates, ik)
         connection_wannier = view(
             intermediates.primitive_values.berry_connection, :, :, :, ik
@@ -496,7 +506,7 @@ function _assemble_observable!(
     berry_workspace = workspace.observable_workspaces.berry_curvature
     observable.formulation isa WYSV06BandResolved &&
         return _band_resolved_berry_curvature!(
-        destination, intermediates, berry_workspace
+        destination, intermediates, berry_workspace, observable.degen_tol
     )
     observable.formulation isa WYSV06 &&
         return _occupied_berry_curvature!(

@@ -79,6 +79,14 @@ A run that stops without converging (e.g. at `max_iter`) is reported with
 `@warn`, since `localize` returns only the gauge; use [`solve`](@ref) to get
 the full [`LocalizationResult`](@ref).
 """
+const _IFT_KWARGS = (
+    :ift_rtol, :ift_atol, :ift_max_iter, :ift_precondition, :ift_on_failure,
+    :ift_stationarity_tol, :ift_consistency_rtol, :ift_check_minimum, :ift_minimum_rtol, :ift_minimum_iterations,
+)
+_strip_ift_kwargs(kw) = (k => v for (k, v) in kw if !(k in _IFT_KWARGS))
+_check_only_ift_kwargs(kw) = all(k -> k in _IFT_KWARGS, keys(kw)) ||
+    throw(ArgumentError("unsupported keyword arguments $(Tuple(setdiff(keys(kw), _IFT_KWARGS)))"))
+
 function localize(
         model,
         obj::Objective = default_objective(model),
@@ -88,8 +96,13 @@ function localize(
         kwargs...,
     )
     problem = Problem(model, obj, layout; evaluation)
-    return _checked_solution(solve(problem, OptimLBFGS(; show_every, kwargs...)))
+    return _checked_solution(solve(problem, OptimLBFGS(; show_every, _strip_ift_kwargs(kwargs)...)))
 end
+
+localize(model, solver::Solver; kwargs...) = localize(model, default_objective(model), solver; kwargs...)
+localize(model, obj::Objective, solver::Solver; kwargs...) = localize(model, obj, default_layout(model, obj), solver; kwargs...)
+localize(model, obj::Objective, layout::Layout, solver::Solver; evaluation = default_evaluation(model, obj, layout), kwargs...) =
+    (_check_only_ift_kwargs(kwargs); _checked_solution(solve(Problem(model, obj, layout; evaluation), solver)))
 
 localize(sm::SpinModel; λ_spin::Real = 1.0, kwargs...) =
     localize(sm, CoupledSpins(MarzariVanderbilt(), λ_spin); kwargs...)
@@ -110,6 +123,12 @@ function _checked_solution(result::LocalizationResult)
 end
 
 function localize(model::Model, pt::ParallelTransport; kwargs...)
+    isempty(kwargs) || throw(
+        ArgumentError(
+            "localize(model, ParallelTransport(); ...) does not accept optimizer keyword arguments " *
+                "$(collect(keys(kwargs))); pass parallel-transport options to `ParallelTransport(; ...)` instead"
+        ),
+    )
     U, _ = parallel_transport(model; use_U = pt.use_U, log_interp = pt.log_interp, tree = pt.tree, flux_weight = pt.flux_weight)
     return U
 end

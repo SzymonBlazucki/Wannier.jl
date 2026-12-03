@@ -229,7 +229,7 @@ function spread(
     n_bvecs = size(M, 3)
     n_bands = size(U, 1)
     n_wann = size(U, 2)
-    FT = real(eltype(M))
+    FT = promote_type(eltype(kneighbors.kstencil.bweights), real(eltype(M)), real(eltype(U)))
     MU, Mt = _alloc_mu_mt_packed(FT, n_kpts, n_bvecs, n_bands, n_wann)
     r = zeros(Vec3{FT}, n_wann)
     guide = _guiding_centers_vector(_check_guiding_centers(guiding_centers), n_wann, FT)
@@ -259,14 +259,21 @@ function Base.show(io::IO, ::MIME"text/plain", Ω::ConstrainedCentersSpread)
     return show_labelled_values(io, ["Ωtotal", "Ωc", "Ω"], [Ω.Ωtotal, Ω.Ωc, _objective_value(inner)])
 end
 
-_omega_grad!(kneighbors, M, ws::FullMeshWorkspace) = _omega_grad!((r, _) -> r, kneighbors, M, ws)
+function _is_symmetric_stencil(
+        bvecs::AbstractVector{<:Vec3}; atol = default_w90_kmesh_tol()
+    )
+    return all(b -> any(b2 -> isapprox(b2, -b; atol), bvecs), bvecs)
+end
+
+_omega_grad!(kneighbors, M, ws::FullMeshWorkspace; U = nothing) =
+    _omega_grad!((r, _) -> r, kneighbors, M, ws; U)
 
 """Gradient with an externally-provided buffer `G`; leaves `ws.GU` untouched."""
-_omega_grad!(G::AbstractArray{<:Complex, 3}, kneighbors, M, ws::FullMeshWorkspace) =
-    _omega_grad!((r, _) -> r, G, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers)
+_omega_grad!(G::AbstractArray{<:Complex, 3}, kneighbors, M, ws::FullMeshWorkspace; U = nothing) =
+    _omega_grad!((r, _) -> r, G, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers, U)
 
-_omega_grad!(penalty::Function, G::AbstractArray{<:Complex, 3}, kneighbors, M, ws::FullMeshWorkspace) =
-    _omega_grad!(penalty, G, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers)
+_omega_grad!(penalty::Function, G::AbstractArray{<:Complex, 3}, kneighbors, M, ws::FullMeshWorkspace; U = nothing) =
+    _omega_grad!(penalty, G, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers, U)
 
 function _omega_grad!(
         penalty::Function,
@@ -277,6 +284,7 @@ function _omega_grad!(
         Mt::AbstractArray{<:Complex, 4},
         MU::AbstractArray{<:Complex, 4};
         rg::AbstractVector{<:Vec3} = zeros(eltype(r), length(r)),
+        U::Union{Nothing, AbstractArray{<:Complex, 3}} = nothing,
     )
     fill!(G, 0)
 
@@ -291,6 +299,17 @@ function _omega_grad!(
     # coordinate precision in the `KSpaceStencil` docstring)
     bvecs = kneighbors.kstencil.bvectors
     wb = kneighbors.kstencil.bweights
+    sym_stencil = _is_symmetric_stencil(bvecs)
+    if !sym_stencil
+        U === nothing && throw(
+            ArgumentError(
+                "spread gradient on a half-space (non-centrosymmetric, e.g. Γ-only) stencil requires `U` to assemble both link endpoints"
+            ),
+        )
+        MdU = zeros(eltype(G), n_bands, n_wann)
+        c_vec = Vector{eltype(G)}(undef, n_wann)
+        kpb_k = kneighbors.kpb_k
+    end
 
     @inbounds for ik in 1:n_kpts
         for ib in 1:n_bvecs
@@ -322,12 +341,25 @@ function _omega_grad!(
                         overlap every band, a perturbed projection, or parallel transport)."
                     )
                 )
+                !sym_stencil && (c_vec[n] = c)
                 for m in 1:n_bands
                     scratch[m, n] = MUkb[m, n] * c
                 end
             end
 
-            view(G, :, :, ik) .+= 4 .* wᵇ .* scratch
+            if sym_stencil
+                view(G, :, :, ik) .+= 4 .* wᵇ .* scratch
+            else
+                view(G, :, :, ik) .+= 2 .* wᵇ .* scratch
+                mul!(MdU, view(M, :, :, ib, ik)', view(U, :, :, ik))
+                for n in 1:n_wann
+                    cc = conj(c_vec[n])
+                    for m in 1:n_bands
+                        MdU[m, n] *= cc
+                    end
+                end
+                view(G, :, :, kpb_k[ib, ik]) .+= 2 .* wᵇ .* MdU
+            end
         end
     end
 
@@ -336,8 +368,8 @@ function _omega_grad!(
     return G
 end
 
-function _omega_grad!(penalty::Function, kneighbors, M, ws::FullMeshWorkspace{T}) where {T}
-    return _omega_grad!(penalty, ws.GU, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers)
+function _omega_grad!(penalty::Function, kneighbors, M, ws::FullMeshWorkspace{T}; U = nothing) where {T}
+    return _omega_grad!(penalty, ws.GU, ws.r, kneighbors, M, ws.Mt, ws.MU; rg = ws.guiding_centers, U)
 end
 
 """
@@ -358,13 +390,13 @@ function _omega_grad(penalty::Function, kneighbors::KpointNeighbors, M::Abstract
     n_bvecs = size(M, 3)
     n_bands = size(U, 1)
     n_wann = size(U, 2)
-    FT = real(eltype(M))
+    FT = promote_type(eltype(kneighbors.kstencil.bweights), real(eltype(M)), real(eltype(U)))
     MU, Mt = _alloc_mu_mt_packed(FT, n_kpts, n_bvecs, n_bands, n_wann)
     r = zeros(Vec3{FT}, n_wann)
     G = zeros(Complex{FT}, n_bands, n_wann, n_kpts)
 
     compute_MU_Mt!(MU, Mt, kneighbors, M, U)
-    return _omega_grad!(penalty, G, r, kneighbors, M, Mt, MU)
+    return _omega_grad!(penalty, G, r, kneighbors, M, Mt, MU; U)
 end
 _omega_grad(kneighbors::KpointNeighbors, M, U) = _omega_grad((r, _) -> r, kneighbors, M, U)
 
@@ -389,7 +421,7 @@ function center(
     n_bvecs = size(M, 3)
     n_bands = size(U, 1)
     n_wann = size(U, 2)
-    FT = real(eltype(M))
+    FT = promote_type(eltype(kneighbors.kstencil.bweights), real(eltype(M)), real(eltype(U)))
     MU, Mt = _alloc_mu_mt_packed(FT, n_kpts, n_bvecs, n_bands, n_wann)
     r = zeros(Vec3{FT}, n_wann)
 

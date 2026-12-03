@@ -1,4 +1,5 @@
-export lowdin_orthonormalize, isunitary, isequivalent
+export lowdin_orthonormalize, lowdin_orthonormalize_jvp, lowdin_orthonormalize_vjp
+export isunitary, isequivalent
 
 """
     $(SIGNATURES)
@@ -6,6 +7,33 @@ export lowdin_orthonormalize, isunitary, isequivalent
 Return the imaginary part of the logarithm of `z`.
 """
 imaglog(z::Complex) = atan(imag(z), real(z))
+
+"""
+Degeneracy-safe Hermitian eigendecomposition hook (overloaded for `ForwardDiff.Dual`
+in `WannierForwardDiffExt`).
+"""
+_hermitian_eigen(A::Hermitian) = eigen(A)
+
+@inline _herm(X::AbstractMatrix) = (X .+ X') ./ 2
+
+function _herm_eig(X::AbstractMatrix{<:LinearAlgebra.BlasFloat})
+    return LAPACK.syev!('V', 'U', Matrix(_herm(X)))
+end
+
+function _herm_eig(X::AbstractMatrix)
+    F = eigen(Hermitian(Matrix(_herm(X))))
+    return (F.values, F.vectors)
+end
+
+"""
+Evaluate a smooth spectral matrix function ``f(H)`` on a Hermitian matrix `X`
+(with derivative `df`, used by the Daleckii–Krein divided-difference overload
+in `WannierForwardDiffExt` and `WannierChainRulesExt`).
+"""
+function _hermitian_func(f::F1, df::F2, X::AbstractMatrix) where {F1, F2}
+    E, V = _herm_eig(X)
+    return V * Diagonal(Complex{eltype(E)}.(f.(E))) * V'
+end
 
 """
     $(SIGNATURES)
@@ -34,6 +62,96 @@ function lowdin_orthonormalize(U::AbstractArray{T, 3}) where {T}
         U2[:, :, ik] .= lowdin_orthonormalize(view(U, :, :, ik))
     end
     return U2
+end
+
+"""
+    $(SIGNATURES)
+
+Exact forward-mode Jacobian-vector product (Fréchet derivative) `(U, dU)` of
+[`lowdin_orthonormalize`](@ref) ``U = A (A^\\dagger A)^{-1/2}`` at `A` along tangent `dA`,
+computed directly from the thin singular value decomposition ``A = U_0 \\Sigma V^\\dagger``
+via the Sylvester equation ``Q \\, \\mathrm{d}Q + \\mathrm{d}Q \\, Q = A^\\dagger \\mathrm{d}A + \\mathrm{d}A^\\dagger A``
+for ``Q = V \\Sigma V^\\dagger``.
+
+Unlike differentiating individual singular vectors, the Sylvester denominator
+``\\sigma_i + \\sigma_j \\ge 2 \\sigma_{\\min}(A) > 0`` is strictly positive whenever `A`
+has full column rank, avoiding both ``0/0`` singularities at degenerate singular values
+(``\\sigma_i = \\sigma_j``, as occur at high-symmetry kpoints) and the ``\\kappa(A)^2``
+conditioning loss of forming ``A^\\dagger A``.
+"""
+function _checked_polar_singular_values(S::AbstractVector{T}, fname::AbstractString) where {T <: Real}
+    isempty(S) && throw(DomainError(zero(T), "$fname: input matrix has zero columns"))
+    smax = maximum(S)
+    smin = minimum(S)
+    tol = 100 * eps(T) * smax
+    (iszero(smax) || smin <= tol) && throw(
+        DomainError(
+            smin,
+            "$fname: input matrix is rank-deficient (σ_min = $smin, σ_max = $smax); " *
+                "the polar factor U = A (A†A)^(-1/2) is not differentiable when σ_min = 0",
+        ),
+    )
+    return S
+end
+
+function lowdin_orthonormalize_jvp(
+        A::AbstractMatrix{<:Complex}, dA::AbstractMatrix{<:Complex}
+    )
+    F = svd(A)
+    U0, V, Vt = F.U, F.V, F.Vt
+    U = U0 * Vt
+    s = _checked_polar_singular_values(F.S, "lowdin_orthonormalize_jvp")
+    M = U0' * dA * V
+    dU = U0 * ((M - M') ./ (s .+ s')) * Vt
+    size(A, 1) > size(A, 2) && (dU .+= (dA - U0 * (U0' * dA)) * (V * Diagonal(inv.(s)) * Vt))
+    return U, dU
+end
+
+function lowdin_orthonormalize_jvp(
+        A::AbstractArray{<:Complex, 3}, dA::AbstractArray{<:Complex, 3}
+    )
+    U = similar(A)
+    dU = similar(dA)
+    for ik in axes(A, 3)
+        U[:, :, ik], dU[:, :, ik] = lowdin_orthonormalize_jvp(
+            view(A, :, :, ik), view(dA, :, :, ik)
+        )
+    end
+    return U, dU
+end
+
+"""
+    $(SIGNATURES)
+
+Exact reverse-mode vector-Jacobian product (pullback) `(U, A_bar)` of
+[`lowdin_orthonormalize`](@ref) at `A` given incoming cotangent `U_bar`, under the
+real Euclidean inner product ``\\langle X, Y \\rangle = \\operatorname{Re}\\operatorname{Tr}(X^\\dagger Y)``,
+computed directly from the thin SVD ``A = U_0 \\Sigma V^\\dagger``.
+"""
+function lowdin_orthonormalize_vjp(
+        A::AbstractMatrix{<:Complex}, U_bar::AbstractMatrix{<:Complex}
+    )
+    F = svd(A)
+    U0, V, Vt = F.U, F.V, F.Vt
+    U = U0 * Vt
+    s = _checked_polar_singular_values(F.S, "lowdin_orthonormalize_vjp")
+    N = U0' * U_bar * V
+    A_bar = U0 * ((N - N') ./ (s .+ s')) * Vt
+    size(A, 1) > size(A, 2) && (A_bar .+= (U_bar - U0 * (U0' * U_bar)) * (V * Diagonal(inv.(s)) * Vt))
+    return U, A_bar
+end
+
+function lowdin_orthonormalize_vjp(
+        A::AbstractArray{<:Complex, 3}, U_bar::AbstractArray{<:Complex, 3}
+    )
+    U = similar(A)
+    A_bar = similar(A)
+    for ik in axes(A, 3)
+        U[:, :, ik], A_bar[:, :, ik] = lowdin_orthonormalize_vjp(
+            view(A, :, :, ik), view(U_bar, :, :, ik)
+        )
+    end
+    return U, A_bar
 end
 
 function orthonormalize_cholesky(U)

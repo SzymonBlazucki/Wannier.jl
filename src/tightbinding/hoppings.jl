@@ -31,12 +31,19 @@ function TightBindingModel(
         hoppings::AbstractDict;
         position::Union{Nothing, AbstractDict} = nothing,
     )
-    lattice = crystal.lattice
+    T = promote_type(
+        eltype(crystal.lattice),
+        (real(eltype(H)) for H in values(hoppings))...,
+        (isnothing(position) ? () : (real(eltype(r)) for r in values(position)))...,
+    )
+    CT = Complex{T}
+    crystal_T = Crystal{T}(crystal)
+    lattice = crystal_T.lattice
     n = length(centers)
-    table = Dict{Vec3{Int}, Matrix{ComplexF64}}()
+    table = Dict{Vec3{Int}, Matrix{CT}}()
     for (R, H) in hoppings
         size(H) == (n, n) || throw(DimensionMismatch("hopping block for R = $R is not $n × $n"))
-        table[Vec3{Int}(R)] = Matrix{ComplexF64}(H)
+        table[Vec3{Int}(R)] = Matrix{CT}(H)
     end
     for (R, H) in collect(table)
         haskey(table, -R) || (table[-R] = Matrix(H'))
@@ -46,7 +53,7 @@ function TightBindingModel(
     Rs = collect(keys(table))
     isnothing(position) || union!(Rs, Vec3{Int}.(keys(position)))
     domain = RSpaceDomain(lattice, Rs)
-    coefficients = zeros(ComplexF64, n, n, length(domain))
+    coefficients = zeros(CT, n, n, length(domain))
     for (iR, R) in enumerate(domain.vectors)
         haskey(table, R) && (coefficients[:, :, iR] .= table[R])
     end
@@ -55,7 +62,7 @@ function TightBindingModel(
     )
     operators = (; hamiltonian)
     if !isnothing(position)
-        rcoef = zeros(ComplexF64, n, n, 3, length(domain))
+        rcoef = zeros(CT, n, n, 3, length(domain))
         for (R, r) in position
             size(r) == (n, n, 3) || throw(DimensionMismatch("position block for R = $R is not $n × $n × 3"))
             rcoef[:, :, :, index_Rvector(domain, Vec3{Int}(R))] .= r
@@ -65,5 +72,5 @@ function TightBindingModel(
             (; position = WannierOperator(rcoef, PolarVector(; time_reversal = Even()), domain; hermitian = true)),
         )
     end
-    return TightBindingModel(crystal, centers, domain, operators, nothing)
+    return TightBindingModel(crystal_T, Vec3{T}.(centers), domain, operators, nothing)
 end

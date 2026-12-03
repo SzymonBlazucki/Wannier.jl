@@ -63,18 +63,18 @@ end
 km_centers() = [KM_SITES[1], KM_SITES[1], KM_SITES[2], KM_SITES[2]]
 
 """Hopping table `H(R)[α-block, β-block] = ⟨0α|H|Rβ⟩` (2×2 spin blocks)."""
-function km_hoppings(km::KaneMele)
+function km_hoppings(km::KaneMele{T}) where {T <: Real}
     t, λ_SO, λ_v, a = km.hopping, km.spin_orbit, km.sublattice_potential, km.lattice_constant
     lat = km_lattice(km)
     cart(α, R) = lat * (KM_SITES[α] + R)
     dnn = a / sqrt(3)
-    id2 = SMatrix{2, 2, ComplexF64}(I)
-    sz = SMatrix{2, 2, ComplexF64}(1, 0, 0, -1)
+    id2 = SMatrix{2, 2, Complex{T}}(I)
+    sz = SMatrix{2, 2, Complex{T}}(1, 0, 0, -1)
     Rs = [Vec3{Int}(i, j, 0) for i in -2:2 for j in -2:2]
-    table = Dict{Vec3{Int}, Matrix{ComplexF64}}()
-    add!(α, β, R, T) = begin
-        H = get!(table, R, zeros(ComplexF64, 4, 4))
-        H[(2α - 1):(2α), (2β - 1):(2β)] .+= T
+    table = Dict{Vec3{Int}, Matrix{Complex{T}}}()
+    add!(α, β, R, blk) = begin
+        H = get!(table, R, zeros(Complex{T}, 4, 4))
+        H[(2α - 1):(2α), (2β - 1):(2β)] .+= blk
     end
     for α in 1:2, β in 1:2, R in Rs
         (α == β && iszero(R)) && continue
@@ -108,8 +108,8 @@ end
 # the sublattices are equivalent (one species) without the staggered potential
 km_labels(km::KaneMele) = iszero(km.sublattice_potential) ? ["X", "X"] : ["X1", "X2"]
 
-TightBindingModel(km::KaneMele) = TightBindingModel(
-    Crystal(km_lattice(km), collect(KM_SITES), km_labels(km)), km_centers(), km_hoppings(km)
+TightBindingModel(km::KaneMele{T}) where {T <: Real} = TightBindingModel(
+    Crystal(km_lattice(km), Vec3{T}.(collect(KM_SITES)), km_labels(km)), km_centers(), km_hoppings(km)
 )
 
 # ---------------------------------------------------------------------------

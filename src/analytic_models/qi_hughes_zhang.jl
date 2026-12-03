@@ -87,20 +87,20 @@ Hopping table `H(R) = ⟨0α|H|Rβ⟩` of `H(k) = Σ_R e^{2πi k·R} H(R)` (Wann
 Bloch convention, `k` fractional): `cos k_j` gives `τ_z ⊗ I₂ / 2` on `±e_j`,
 `sin k_j` gives `∓(i/2) τ_y ⊗ σ_j` on `±e_j`, and `m₀ τ_z ⊗ I₂` is on site.
 """
-function qhz_hoppings(qhz::QiHughesZhang)
+function qhz_hoppings(qhz::QiHughesZhang{T}) where {T <: Real}
     m₀ = qhz.mass
-    table = Dict{Vec3{Int}, Matrix{ComplexF64}}()
-    table[Vec3{Int}(0, 0, 0)] = Matrix(m₀ * kron(QHZ_TAU_Z, QHZ_ID2))
+    table = Dict{Vec3{Int}, Matrix{Complex{T}}}()
+    table[Vec3{Int}(0, 0, 0)] = Matrix{Complex{T}}(m₀ * kron(QHZ_TAU_Z, QHZ_ID2))
     for j in 1:3
         e = Vec3{Int}(ntuple(i -> i == j ? 1 : 0, 3))
-        table[e] = Matrix(kron(QHZ_TAU_Z, QHZ_ID2) / 2 - im / 2 * kron(QHZ_TAU_Y, QHZ_SIGMA[j]))
-        table[-e] = Matrix(kron(QHZ_TAU_Z, QHZ_ID2) / 2 + im / 2 * kron(QHZ_TAU_Y, QHZ_SIGMA[j]))
+        table[e] = Matrix{Complex{T}}(kron(QHZ_TAU_Z, QHZ_ID2) / 2 - im / 2 * kron(QHZ_TAU_Y, QHZ_SIGMA[j]))
+        table[-e] = Matrix{Complex{T}}(kron(QHZ_TAU_Z, QHZ_ID2) / 2 + im / 2 * kron(QHZ_TAU_Y, QHZ_SIGMA[j]))
     end
     return table
 end
 
-TightBindingModel(qhz::QiHughesZhang) = TightBindingModel(
-    Crystal(qhz_lattice(qhz), [QHZ_ORIGIN], ["X"]), qhz_centers(), qhz_hoppings(qhz)
+TightBindingModel(qhz::QiHughesZhang{T}) where {T <: Real} = TightBindingModel(
+    Crystal(qhz_lattice(qhz), [Vec3{T}(QHZ_ORIGIN)], ["X"]), qhz_centers(), qhz_hoppings(qhz)
 )
 
 # ---------------------------------------------------------------------------

@@ -229,13 +229,18 @@ function _branch_structure(kstencil::KSpaceStencil{T}) where {T}
     bvecs, wb = kstencil.bvectors, kstencil.bweights
     atol = default_w90_kmesh_tol()
     base, multiple = _parallel_multiples(bvecs)
-    reps, partner = Int[], zeros(Int, length(bvecs))
+    reps_all, partner = Int[], zeros(Int, length(bvecs))
     for ib in findall(==(1), multiple)
-        j = findfirst(jb -> isapprox(bvecs[jb], -bvecs[ib]; atol), reps)
-        j === nothing ? push!(reps, ib) : (partner[ib] = reps[j])
+        j = findfirst(jb -> isapprox(bvecs[jb], -bvecs[ib]; atol), reps_all)
+        j === nothing ? push!(reps_all, ib) : (partner[ib] = reps_all[j])
     end
+    ω_all = [abs(wb[j]) + sum((abs(wb[ib]) for ib in eachindex(bvecs) if partner[ib] == j); init = zero(T)) for j in reps_all]
+    ω_max = maximum(_primal_real, ω_all; init = 0.0)
+    ω_tol = 1.0e-12 * max(ω_max, 1.0)
+    act = findall(w -> _primal_real(w) > ω_tol, ω_all)
+    reps, zero_reps, ω = reps_all[act], reps_all[setdiff(eachindex(reps_all), act)], ω_all[act]
     P = length(reps)
-    ω = [abs(wb[j]) + sum((abs(wb[ib]) for ib in eachindex(bvecs) if partner[ib] == j); init = zero(T)) for j in reps]
+    P < 3 && return nothing
     A = T[bvecs[j][k] for j in reps, k in 1:3]
     # weighted residual quadratic of the branch shifts: min_r Σ ω (A r + θ - 2πn)² = (2π)² (n - y)ᵀ Q (n - y)
     W = Diagonal(ω)
@@ -261,7 +266,7 @@ function _branch_structure(kstencil::KSpaceStencil{T}) where {T}
         loops[k, l] = D
         loops[S, l] = round.(Int, -D .* (GS' \ Float64.(g[k])))
     end
-    return (; base, multiple, reps, partner, ω, Q, S, rest, classes, loops)
+    return (; base, multiple, reps, zero_reps, partner, ω, Q, S, rest, classes, loops)
 end
 
 """
@@ -294,14 +299,68 @@ branches are found deterministically.
    ``m θ_{\\mathbf{b}}``, i.e. ``\\arg z_{m\\mathbf{b}} - m θ_{\\mathbf{b}}``
    on the principal branch, small for a smooth Wannier function.
 """
+function _integer_quad_argmin(Grr::AbstractMatrix{T}, c::AbstractVector{T}) where {T}
+    m = length(c)
+    m == 0 && return Int[]
+    # Permute smallest diagonals first so Cholesky upper factor R puts largest weights
+    # at the bottom (branched first) and tiny-weight loops at the top (tightly bounded).
+    perm = sortperm([Float64(_primal_real(Grr[i, i])) for i in 1:m])
+    Gp = Symmetric(Float64.(_primal_real.(Grr[perm, perm])))
+    cp = Float64.(_primal_real.(c[perm]))
+    F = cholesky(Gp; check = false)
+    if !issuccess(F)
+        return round.(Int, cp[invperm(perm)])
+    end
+    R = F.U
+    xbest = round.(Int, cp)
+    qbest_ref = Ref(dot(xbest .- cp, Gp * (xbest .- cp)))
+    xcur = copy(xbest)
+
+    function search(k::Int, acc::Float64)
+        acc >= qbest_ref[] && return
+        shift = 0.0
+        @inbounds for j in (k + 1):m
+            shift += R[k, j] * (xcur[j] - cp[j])
+        end
+        rkk = R[k, k]
+        u = cp[k] - shift / rkk
+        u0 = round(Int, u)
+        step = u >= u0 ? 1 : -1
+        # Schnorr-Euchner zig-zag around u0 (monotone increasing in |xi - u|)
+        delta = 0
+        while true
+            xi = u0 + delta
+            d = rkk * (xi - u)
+            new_acc = acc + d * d
+            new_acc >= qbest_ref[] && break
+            xcur[k] = xi
+            if k == 1
+                qbest_ref[] = new_acc
+                copyto!(xbest, xcur)
+            else
+                search(k - 1, new_acc)
+            end
+            delta = delta == 0 ? step : (delta * step > 0 ? -delta : -delta + step)
+        end
+        return
+    end
+    search(m, 0.0)
+    out = Vector{Int}(undef, m)
+    @inbounds for i in 1:m
+        out[perm[i]] = xbest[i]
+    end
+    return out
+end
+
 function _consistent_phases(kstencil::KSpaceStencil{T}, z::AbstractMatrix) where {T}
     bs = _branch_structure(kstencil)
     # fewer than three independent pairs (Γ-only meshes): principal branches
     bs === nothing && return angle.(z)
-    (; base, multiple, reps, partner, Q, S, rest, classes) = bs
+    (; base, multiple, reps, zero_reps, partner, ω, Q, S, rest, classes) = bs
     bvecs, P = kstencil.bvectors, length(reps)
+    A_act = T[bvecs[j][k] for j in reps, k in 1:3]
+    W_act = Diagonal(ω)
     Grr = Q[rest, rest]
-    Ginv = isempty(rest) ? zeros(T, 0, 0) : inv(Grr)
     θ = angle.(z)
     for n in axes(z, 1)
         y = [angle(z[n, j]) for j in reps] ./ 2π
@@ -311,21 +370,20 @@ function _consistent_phases(kstencil::KSpaceStencil{T}, z::AbstractMatrix) where
             nfull[S] = nS
             if !isempty(rest)
                 c = y[rest] - Grr \ (Q[rest, S] * (nS - y[S]))
-                x0 = round.(Int, c)
-                ρ = dot(x0 - c, Grr * (x0 - c))
-                h = [sqrt(ρ * Ginv[i, i]) for i in eachindex(rest)]
-                xbest, qbest = x0, ρ
-                for x in Iterators.product((floor(Int, c[i] - h[i]):ceil(Int, c[i] + h[i]) for i in eachindex(rest))...)
-                    q = dot(collect(x) - c, Grr * (collect(x) - c))
-                    q < qbest && ((xbest, qbest) = (collect(x), q))
-                end
-                nfull[rest] = xbest
+                nfull[rest] = _integer_quad_argmin(Grr, c)
             end
             q = dot(nfull - y, Q * (nfull - y))
             q < best - sqrt(eps(T)) && ((best, nbest) = (q, nfull))
         end
         for (j, ib) in enumerate(reps)
             θ[n, ib] = 2π * (y[j] - nbest[j])
+        end
+        if !isempty(zero_reps)
+            r_fit = -((A_act' * W_act * A_act) \ (A_act' * W_act * [θ[n, ib] for ib in reps]))
+            for ib in zero_reps
+                θ_ref = -(bvecs[ib] ⋅ r_fit)
+                θ[n, ib] = θ_ref + rem2pi(angle(z[n, ib]) - θ_ref, RoundNearest)
+            end
         end
         for ib in eachindex(bvecs)
             partner[ib] == 0 && continue
@@ -350,7 +408,9 @@ mesh nearest the origin (the center is fixed only modulo the supercell).
 function _zone_average_centers(ks::KSpaceStencil{T}, z::AbstractMatrix) where {T}
     bvecs, wb = ks.bvectors, ks.bweights
     θ = _consistent_phases(ks, z)
-    supercell = 2π * inv(Matrix(ks.recip_lattice))' * Diagonal(ks.kgrid)
+    # static 3 × 3 inverse and solve: closed form, also correct for dual numbers with a
+    # diagonal or triangular primal lattice (see WannierForwardDiffExt)
+    supercell = 2π * inv(ks.recip_lattice)' * Diagonal(Vec3{Int}(ks.kgrid))
     fold(x) = Vec3{T}(supercell * ((f = supercell \ x); f .- round.(f)))
     return [fold(-sum(wb[ib] * bvecs[ib] * θ[n, ib] for ib in axes(z, 2))) for n in axes(z, 1)]
 end

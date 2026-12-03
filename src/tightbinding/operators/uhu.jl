@@ -121,11 +121,42 @@ function _hamiltonian_times_position_kspace(
         eigenvalues::AbstractMatrix,
     )
     n_bands, _, n_bvecs, n_kpts = size(overlaps)
-    Hkb = zeros(eltype(overlaps), n_bands, n_bands, n_bvecs, n_kpts)
+    CT = promote_type(eltype(overlaps), Complex{real(eltype(eigenvalues))})
+    Hkb = zeros(CT, n_bands, n_bands, n_bvecs, n_kpts)
     for ik in 1:n_kpts
         εₖ = view(eigenvalues, :, ik)
         for ib in 1:n_bvecs
             view(Hkb, :, :, ib, ik) .= Diagonal(εₖ) * view(overlaps, :, :, ib, ik)
+        end
+    end
+    return Hkb
+end
+
+function _hamiltonian_times_position_kspace(
+        overlaps::AbstractArray{<:Complex, 4},
+        kpb_k::AbstractMatrix{Int},
+        kpb_G::AbstractMatrix,
+        hamiltonian_bloch::BlochOperator,
+    )
+    vals = hamiltonian_bloch.values
+    ndims(vals) == 2 && return _hamiltonian_times_position_kspace(
+        overlaps, kpb_k, kpb_G, vals
+    )
+    ndims(vals) == 3 || throw(
+        ArgumentError("expected 2D or 3D `hamiltonian_bloch.values`, got $(ndims(vals))D")
+    )
+    n_bands, _, n_bvecs, n_kpts = size(overlaps)
+    size(vals) == (n_bands, n_bands, n_kpts) || throw(
+        DimensionMismatch(
+            "hamiltonian_bloch has size $(size(vals)), expected ($n_bands, $n_bands, $n_kpts)"
+        )
+    )
+    CT = promote_type(eltype(overlaps), Complex{real(eltype(vals))})
+    Hkb = zeros(CT, n_bands, n_bands, n_bvecs, n_kpts)
+    for ik in 1:n_kpts
+        Hk = view(vals, :, :, ik)
+        for ib in 1:n_bvecs
+            mul!(view(Hkb, :, :, ib, ik), Hk, view(overlaps, :, :, ib, ik))
         end
     end
     return Hkb

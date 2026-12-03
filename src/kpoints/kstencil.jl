@@ -72,6 +72,10 @@ function KSpaceStencil(
     return KSpaceStencil{T}(recip_lattice, kgrid, bvectors, bweights)
 end
 
+KSpaceStencil{T}(ks::KSpaceStencil{T}) where {T <: Real} = ks
+KSpaceStencil{T}(ks::KSpaceStencil) where {T <: Real} =
+    KSpaceStencil{T}(ks.recip_lattice, ks.kgrid, ks.bvectors, ks.bweights)
+
 """
     $(TYPEDEF)
 
@@ -129,10 +133,35 @@ struct KpointNeighbors{T <: Real}
         end
         return new{T}(kstencil, kpts, kpb_k, kpb_G)
     end
+
+    function KpointNeighbors{T}(
+            kstencil::KSpaceStencil{T},
+            kpoints::AbstractVector,
+            kpb_k::AbstractMatrix{<:Integer},
+            kpb_G::AbstractMatrix,
+        ) where {T <: Real}
+        return new{T}(
+            kstencil,
+            Vector{Vec3{T}}(kpoints),
+            Matrix{Int}(kpb_k),
+            Matrix{Vec3{Int}}(kpb_G),
+        )
+    end
 end
 
 KpointNeighbors(kstencil::KSpaceStencil{T}, kpoints::AbstractVector) where {T} =
     KpointNeighbors{T}(kstencil, kpoints)
+
+KpointNeighbors(
+    kstencil::KSpaceStencil{T},
+    kpoints::AbstractVector,
+    kpb_k::AbstractMatrix{<:Integer},
+    kpb_G::AbstractMatrix,
+) where {T} = KpointNeighbors{T}(kstencil, kpoints, kpb_k, kpb_G)
+
+KpointNeighbors{T}(kn::KpointNeighbors{T}) where {T <: Real} = kn
+KpointNeighbors{T}(kn::KpointNeighbors) where {T <: Real} =
+    KpointNeighbors{T}(KSpaceStencil{T}(kn.kstencil), kn.kpoints, kn.kpb_k, kn.kpb_G)
 
 """
     KpointNeighbors(recip_lattice, kpoints, kpb_k, kpb_G)
@@ -174,7 +203,8 @@ function bvectors(
     )
     (0 < ik <= length(kpoints)) || error("ik out of bounds")
     n_bvecs = size(kpb_k, 1)
-    bvecs = zeros(Vec3{Float64}, n_bvecs)
+    T = promote_type(eltype(recip_lattice), eltype(eltype(kpoints)), Float64)
+    bvecs = zeros(Vec3{T}, n_bvecs)
     for ib in 1:n_bvecs
         ikpb = kpb_k[ib, ik]
         G = kpb_G[ib, ik]
@@ -660,6 +690,21 @@ function sort_bvectors(
     return KSpaceStencil(recip_lattice, shells.kgrid, bvectors[perm], bweights[perm])
 end
 
+function _sort_augmented_shells(
+        shells::KSpaceStencilShells; atol = default_w90_kmesh_tol()
+    )
+    kpoints = shells.kpoints
+    recip_lattice = shells.recip_lattice
+    translations = _w90_sorted_translations(recip_lattice)
+
+    bvectors, bweights = flatten_shells(shells)
+    inv_recip_lattice = inv(recip_lattice)
+    bvectors_frac = [inv_recip_lattice * b for b in bvectors]
+    ik_equiv, G_equiv = bvectors_to_kpb(bvectors_frac, kpoints[1], kpoints)
+    perm = sort_kpb(norm.(bvectors), ik_equiv, G_equiv, translations; atol)
+    return KSpaceStencil(recip_lattice, shells.kgrid, bvectors[perm], bweights[perm])
+end
+
 """
     w90_bvector_order(kneighbors; atol = default_w90_kmesh_tol()) -> Matrix{Int}
 
@@ -854,6 +899,13 @@ wannier90 at `kpoints[1]`; apply the stencil to them with
     `higher_order_coefficients(order)`; e.g.
     [`fitted_higher_order_coefficients`](@ref) trades moment conditions for a
     kernel closer to the variance on the circle.
+- `shell_continuation`: controls how lattice-strain derivatives (`ForwardDiff.Dual`
+    and `ChainRulesCore.rrule`) handle high-symmetry meshes where the unperturbed shells
+    cannot keep ``\\sum_b w_b \\mathbf{b}\\mathbf{b}^\\top = I`` to first order:
+    `:none` (default, fail-fast `ArgumentError`), `:smooth` (append the minimum extra
+    zero-weight shells to reach rank 6 and solve via a direction-independent
+    hierarchical block-orthogonal linear continuation), or `:directional` (exact
+    one-sided ray derivative along a single `N = 1` strain direction).
 
 # Return
 - a [`KSpaceStencil`](@ref) struct
@@ -875,6 +927,250 @@ wannier90 at `kpoints[1]`; apply the stencil to them with
 """
 function kspace_stencil end
 
+function _outer6_col(b::Vec3{V}) where {V}
+    return SVector{6, V}(
+        b[1] * b[1], b[1] * b[2], b[2] * b[2], b[1] * b[3], b[2] * b[3], b[3] * b[3]
+    )
+end
+
+"Group `bvecs` into fixed, direction-independent antipodal pairs `{b, -b}` and build the `6 × m` Voigt outer-product matrix."
+function _antipodal_pair_columns(bvecs::AbstractVector{Vec3{V}}; atol::Real = default_w90_kmesh_tol()) where {V}
+    nb = length(bvecs)
+    assigned = falses(nb)
+    pairs = Vector{Int}[]
+    for i in 1:nb
+        assigned[i] && continue
+        grp = Int[i]
+        assigned[i] = true
+        for j in (i + 1):nb
+            if !assigned[j] && isapprox(bvecs[j], -bvecs[i]; atol)
+                push!(grp, j)
+                assigned[j] = true
+                break
+            end
+        end
+        push!(pairs, grp)
+    end
+    P = zeros(V, 6, length(pairs))
+    for (col, grp) in enumerate(pairs)
+        c = zero(SVector{6, V})
+        for ib in grp
+            c += _outer6_col(bvecs[ib])
+        end
+        P[:, col] .= c
+    end
+    return pairs, P
+end
+
+"""
+Direction-independent hierarchical block-orthogonal pseudoinverse linear operator
+`L::Matrix{V}` (`n_aug × 6`) mapping first-order completeness forcing `f ∈ ℝ⁶` to
+b-vector weight derivatives `dw = -L * f`.
+
+Layer 0 comprises the active unperturbed shells (`shells0`, `w₀ > 0`) grouped into
+antipodal pairs; each appended zero-weight shell `j = 1:k_aug` solves strictly on
+the orthogonal complement `range([P₀, ..., P_{j-1}])^⊥`, guaranteeing:
+(i) exact Fréchet linearity in `dB`, (ii) exact `ForwardDiff` == `ChainRules` parity,
+(iii) exact reduction to `:none` whenever `f ∈ range(P₀)`, and (iv) crystal point-group
+equivariance with exact convex continuation weights `α* = 2/3` (`fcc`) and `1/2` (`sc`).
+Returns `(L, rank_total, rank_base, P_base)`.
+"""
+function _smooth_linear_weight_map(
+        ks_aug::KSpaceStencil{V},
+        shells0::KSpaceStencilShells,
+        cand::KSpaceStencilShells,
+        unused::AbstractVector{<:Integer},
+        k_aug::Int;
+        atol::Real = default_w90_kmesh_tol(),
+        rtol::Real = 1.0e-10,
+    ) where {V}
+    n_aug = length(ks_aug.bvectors)
+    layer_bvecs = Vector{Vector{Int}}()
+    assigned = falses(n_aug)
+
+    # Layer 0: all b-vectors belonging to the unperturbed active shells (`shells0`).
+    base_raw = reduce(vcat, shells0.bvectors)
+    layer0 = Int[]
+    for ib in 1:n_aug
+        if any(b -> isapprox(ks_aug.bvectors[ib], b; atol), base_raw)
+            push!(layer0, ib)
+            assigned[ib] = true
+        end
+    end
+    push!(layer_bvecs, layer0)
+
+    # Layers 1..k_aug: each appended unused shell in order.
+    for j in 1:k_aug
+        sh_raw = cand.bvectors[unused[j]]
+        lj = Int[]
+        for ib in 1:n_aug
+            assigned[ib] && continue
+            if any(b -> isapprox(ks_aug.bvectors[ib], b; atol), sh_raw)
+                push!(lj, ib)
+                assigned[ib] = true
+            end
+        end
+        isempty(lj) || push!(layer_bvecs, lj)
+    end
+
+    # Build antipodal-pair columns per layer.
+    n_layers = length(layer_bvecs)
+    layer_pairs = Vector{Vector{Vector{Int}}}(undef, n_layers)
+    layer_P = Vector{Matrix{V}}(undef, n_layers)
+    for l in 1:n_layers
+        idxs = layer_bvecs[l]
+        sub_pairs, P_l = _antipodal_pair_columns(ks_aug.bvectors[idxs]; atol)
+        layer_pairs[l] = [[idxs[k] for k in grp] for grp in sub_pairs]
+        layer_P[l] = P_l
+    end
+
+    # Compute orthogonal complement projectors Π_{<l}^⊥ for each layer l = 1..n_layers.
+    projs_perp = Vector{Matrix{V}}(undef, n_layers)
+    projs_perp[1] = Matrix{V}(I, 6, 6)
+    P_cum = zeros(V, 6, 0)
+    rank_base = 0
+    for l in 1:n_layers
+        if l > 1
+            F_cum = svd(P_cum)
+            tol_c = rtol * max(isempty(F_cum.S) ? zero(V) : first(F_cum.S), eps(V))
+            r_c = count(>(tol_c), F_cum.S)
+            if r_c == 0
+                projs_perp[l] = Matrix{V}(I, 6, 6)
+            else
+                U_c = F_cum.U[:, 1:r_c]
+                projs_perp[l] = Matrix{V}(I, 6, 6) - U_c * U_c'
+            end
+        end
+        P_cum = hcat(P_cum, layer_P[l])
+        if l == 1
+            s1 = svdvals(layer_P[1])
+            rank_base = count(>(rtol * max(isempty(s1) ? zero(V) : first(s1), eps(V))), s1)
+        end
+    end
+    s_tot = svdvals(P_cum)
+    rank_total = count(>(rtol * max(isempty(s_tot) ? zero(V) : first(s_tot), eps(V))), s_tot)
+
+    # Back-substitution from top layer down to layer 1:
+    #   R_top = I₆
+    #   G_l   = (Π_{<l}^⊥ P_l)⁺ (Π_{<l}^⊥ R_l)
+    #   R_{l-1} = R_l - P_l * G_l
+    # so ∑_l P_l G_l = Π_{range(P_cum)} and dw = -L * f gives P_cum * dw = -Π f.
+    L = zeros(V, n_aug, 6)
+    R_rem = Matrix{V}(I, 6, 6)
+    for l in n_layers:-1:1
+        P_l = layer_P[l]
+        isempty(P_l) && continue
+        A_l = projs_perp[l] * P_l
+        s_l = svdvals(A_l)
+        if !isempty(s_l) && first(s_l) > rtol * max(isempty(s_tot) ? zero(V) : first(s_tot), eps(V))
+            G_l = pinv(A_l; rtol) * (projs_perp[l] * R_rem)
+            for (col, grp) in enumerate(layer_pairs[l]), ib in grp
+                for r in 1:6
+                    L[ib, r] = G_l[col, r]
+                end
+            end
+            R_rem = R_rem - P_l * G_l
+        end
+    end
+    return L, rank_total, rank_base, layer_P[1]
+end
+
+function _smooth_shell_augmentation_count(
+        shells0::KSpaceStencilShells,
+        cand::KSpaceStencilShells,
+        unused::AbstractVector{<:Integer};
+        atol::Real = default_w90_kmesh_tol(),
+    )
+    isempty(unused) && return 0
+    outer_cols(sh_list) = begin
+        bvecs = reduce(vcat, sh_list)
+        M = zeros(Float64, 6, length(bvecs))
+        for (j, b) in enumerate(bvecs)
+            M[:, j] .= _outer6_col(Vec3{Float64}(b))
+        end
+        return M
+    end
+    rank_of(M) = begin
+        sv = svdvals(M)
+        isempty(sv) && return 0
+        count(>(1.0e-10 * max(first(sv), eps(Float64))), sv)
+    end
+    all_shells = [shells0.bvectors; cand.bvectors[unused]]
+    target_rank = rank_of(outer_cols(all_shells))
+    for k in 0:length(unused)
+        cur_shells = k == 0 ? shells0.bvectors : [shells0.bvectors; cand.bvectors[unused[1:k]]]
+        rank_of(outer_cols(cur_shells)) >= target_rank && return k
+    end
+    return length(unused)
+end
+
+function _halfspace_shells_Γ(shells::KSpaceStencilShells; atol = default_w90_kmesh_tol())
+    bvecs_half = map(shells.bvectors) do bvecs
+        pos_oct = filter(v -> all(v .>= -atol), bvecs)
+        if length(pos_oct) == length(bvecs) ÷ 2
+            return pos_oct
+        end
+        filter(bvecs) do v
+            (v[1] > atol) ||
+                (abs(v[1]) <= atol && v[2] > atol) ||
+                (abs(v[1]) <= atol && abs(v[2]) <= atol && v[3] > atol)
+        end
+    end
+    return KSpaceStencilShells(
+        shells.recip_lattice,
+        shells.kgrid,
+        shells.kpoints,
+        bvecs_half,
+        [2w for w in shells.bweights],
+    )
+end
+
+function _build_kspace_stencil(
+        solve_bweights,
+        recip_lattice::Mat3,
+        kgrid::AbstractVector,
+        kpoints::AbstractVector;
+        atol = default_w90_kmesh_tol(),
+        max_shells = default_w90_bvectors_search_shells(),
+        order::Integer = 1,
+        coefficients::AbstractVector = higher_order_coefficients(order),
+        shell_continuation::Symbol = :none,
+    )
+    shell_continuation in (:smooth, :directional, :none) || throw(
+        ArgumentError(
+            "shell_continuation must be :smooth, :directional or :none, got :$shell_continuation"
+        ),
+    )
+    length(coefficients) == order || throw(
+        ArgumentError("expected $order coefficients, one per multiple, got $(length(coefficients))")
+    )
+    raw = search_shells(recip_lattice, kgrid, kpoints; atol, max_shells)
+    cand = delete_shells(raw, check_parallel(raw))
+    keep0, w0_sh = solve_bweights(cand; atol)
+    shells = delete_shells(cand, keep0)
+    shells.bweights .= w0_sh
+    if all(kgrid .== 1)
+        shells = delete_shells_Γ(shells)
+        shell_continuation === :smooth && (cand = _halfspace_shells_Γ(cand; atol))
+    end
+    check_completeness(shells; atol)
+    if shell_continuation === :smooth
+        unused = setdiff(1:length(cand.bvectors), keep0)
+        k_aug = _smooth_shell_augmentation_count(shells, cand, unused; atol)
+        if k_aug > 0
+            shells = KSpaceStencilShells(
+                recip_lattice,
+                kgrid,
+                kpoints,
+                [shells.bvectors; cand.bvectors[unused[1:k_aug]]],
+                [shells.bweights; zeros(eltype(shells.bweights), k_aug)],
+            )
+            return _higher_order_stencil(_sort_augmented_shells(shells; atol), coefficients)
+        end
+    end
+    return _higher_order_stencil(sort_bvectors(shells; atol), coefficients)
+end
+
 function kspace_stencil(
         recip_lattice::Mat3,
         kgrid::AbstractVector,
@@ -884,13 +1180,19 @@ function kspace_stencil(
         max_shells = default_w90_bvectors_search_shells(),
         order::Integer = 1,
         coefficients::AbstractVector = higher_order_coefficients(order),
+        shell_continuation::Symbol = :none,
     )
-    shells = KSpaceStencilShells(recip_lattice, kgrid, kpoints; atol, max_shells)
-    # generate bvectors for each kpoint
-    length(coefficients) == order || throw(
-        ArgumentError("expected $order coefficients, one per multiple, got $(length(coefficients))")
+    return _build_kspace_stencil(
+        compute_bweights,
+        recip_lattice,
+        kgrid,
+        kpoints;
+        atol,
+        max_shells,
+        order,
+        coefficients,
+        shell_continuation,
     )
-    return _higher_order_stencil(sort_bvectors(shells; atol), coefficients)
 end
 
 function kspace_stencil(
@@ -902,14 +1204,19 @@ function kspace_stencil(
         max_shells = default_w90_bvectors_search_shells(),
         order::Integer = 1,
         coefficients::AbstractVector = higher_order_coefficients(order),
+        shell_continuation::Symbol = :none,
     )
-    shells = KSpaceStencilShells(
-        compute_positive_bweights, recip_lattice, kgrid, kpoints; atol, max_shells
+    return _build_kspace_stencil(
+        compute_positive_bweights,
+        recip_lattice,
+        kgrid,
+        kpoints;
+        atol,
+        max_shells,
+        order,
+        coefficients,
+        shell_continuation,
     )
-    length(coefficients) == order || throw(
-        ArgumentError("expected $order coefficients, one per multiple, got $(length(coefficients))")
-    )
-    return _higher_order_stencil(sort_bvectors(shells; atol), coefficients)
 end
 
 """

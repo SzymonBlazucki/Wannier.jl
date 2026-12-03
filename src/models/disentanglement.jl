@@ -257,10 +257,11 @@ function orthonormalize_frozen(U::AbstractMatrix{T}, frozen::AbstractVector{Bool
     # I = <wr|wr> = Ur' <ψ|ψ> Ur  =>  Ur' * Ur = I
     # Use Lowdin normalization but needs to limit the number of independent vectors.
     A, S, B = svd(Ur)
-    atol = 1.0e-10
+    RT = real(eltype(U))
+    atol = RT === Float64 ? 1.0e-10 : max(RT(1.0e-10), 1000 * eps(RT))
     @assert count(x -> x > atol, S) == nwann - count(frozen) "S = $S"
     S[S .> atol] .= 1
-    S[S .< atol] .= 0
+    S[S .<= atol] .= 0
     Ur = A * Diagonal(S) * B'
 
     V = similar(U)

@@ -460,10 +460,20 @@ Delete negetive bvectors for Γ-point calculation.
 
 Since bvectors are symmetric, this removes half of the bvectors.
 """
-function delete_shells_Γ(shells::KSpaceStencilShells)
+function delete_shells_Γ(shells::KSpaceStencilShells; atol = default_w90_kmesh_tol())
     bvectors = map(shells.bvectors) do bvecs  # for each shell
-        bvecs_new = filter(v -> all(v .>= 0), bvecs)
-        if length(bvecs_new) != length(bvecs) // 2
+        iseven(length(bvecs)) || error("Non-symmetric bvectors for Γ-point calculation: ", bvecs)
+        half = length(bvecs) ÷ 2
+        bvecs_new = filter(v -> all(v .>= -atol), bvecs)
+        if length(bvecs_new) != half
+            bvecs_new = filter(bvecs) do v
+                (v[1] > atol) ||
+                    (abs(v[1]) <= atol && v[2] > atol) ||
+                    (abs(v[1]) <= atol && abs(v[2]) <= atol && v[3] > atol)
+            end
+        end
+        if length(bvecs_new) != half ||
+                !all(v -> any(w -> isapprox(w, -v; atol), bvecs), bvecs_new)
             error("Non-symmetric bvectors for Γ-point calculation: ", bvecs)
         end
         bvecs_new

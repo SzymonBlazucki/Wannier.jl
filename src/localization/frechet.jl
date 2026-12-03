@@ -171,7 +171,15 @@ function _frechet_centers(
                 # Ω_F (negative weights): leave it along the most negative
                 # direction, to the side and by the length that lower φ
                 λ, V = eigen(Symmetric(Matrix(J)))
-                λ[1] >= -sqrt(eps(T)) * maximum(abs, λ) && (converged = true; break)
+                if λ[1] >= -sqrt(eps(T)) * maximum(abs, λ)
+                    λmax = maximum(abs, λ)
+                    if λmax > 0
+                        inv_λ = [l > sqrt(eps(T)) * λmax ? inv(l) : zero(T) for l in λ]
+                        r[n] -= Vec3{T}(V * (inv_λ .* (V' * F)))
+                    end
+                    converged = true
+                    break
+                end
                 v, φ0, step = Vec3{T}(V[:, 1]), φ(n, r[n]), smax
                 while step > 1.0e-6 * smax && min(φ(n, r[n] + step * v), φ(n, r[n] - step * v)) >= φ0
                     step /= 2
@@ -331,6 +339,15 @@ function _frechet_center_penalty_seed(kstencil::KSpaceStencil, z::AbstractMatrix
     for g in groups
         c = r[first(g)]
         J = sum(wb[ib] * real(cis(bvecs[ib] ⋅ c) * z[n, ib]) * (bvecs[ib] * bvecs[ib]') for n in g, ib in eachindex(bvecs))
+        J0 = Mat3{Float64}(_primal_real.(J))
+        s_J = svdvals(J0)
+        (isempty(s_J) || last(s_J) <= 1.0e-12 * max(first(s_J), 1.0)) && throw(
+            DomainError(
+                last(s_J),
+                "Fréchet center Jacobian J is singular/ill-conditioned at stationary center c = $c; " *
+                    "center penalty gradient is undefined"
+            ),
+        )
         v = J \ sum(c - targets[m] for m in g)
         for n in g, ib in eachindex(bvecs)
             K[n, ib] = -im * λ * (wb[ib] / nk) * cis(-(bvecs[ib] ⋅ c)) * (bvecs[ib] ⋅ v)

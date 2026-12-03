@@ -9,43 +9,82 @@ _law_label(::_HamiltonianPositionLaw) = "⟨0m|H(r - R)|Rn⟩"
 _law_label(::_PositionHamiltonianPositionLaw) = "⟨0m|r H(r - R)|Rn⟩"
 
 """
-    HamiltonianPosition()
+    HamiltonianPosition(hamiltonian_bloch = nothing)
 
 Construct the Wannier-gauge matrix elements
 ``\\langle\\mathbf{0}m|H(\\mathbf{r}-\\mathbf{R})|\\mathbf{R}n\\rangle``
 needed by [`OrbitalMagnetization`](@ref). Supply the recipe as the
 `:hamiltonian_position` entry of `TightBindingModel(...; operators = ...)`.
+
+When `hamiltonian_bloch` is omitted, `TightBindingModel` automatically forwards its
+own `hamiltonian_bloch` argument if provided, and otherwise falls back to
+`Diagonal(model.eigenvalues)` (valid only when `model` is in the Bloch eigenbasis).
 """
-struct HamiltonianPosition end
+struct HamiltonianPosition{H <: Union{Nothing, BlochOperator}}
+    hamiltonian_bloch::H
+end
+
+HamiltonianPosition() = HamiltonianPosition(nothing)
+
+_bind_hamiltonian_bloch(::HamiltonianPosition{Nothing}, hb::BlochOperator) =
+    HamiltonianPosition(hb)
+_bind_hamiltonian_bloch(op, ::BlochOperator) = op
 
 _operator_description(::HamiltonianPosition) = (;
     law = _HamiltonianPositionLaw(), hermitian = false,
 )
 
 function _validate_operator_input(
-        ::Symbol,
-        ::HamiltonianPosition,
-        ::Integer,
-        ::Integer,
+        name::Symbol,
+        hp::HamiltonianPosition,
+        n_bands::Integer,
+        n_kpts::Integer,
     )
+    if !isnothing(hp.hamiltonian_bloch)
+        _validate_operator_input(name, hp.hamiltonian_bloch, n_bands, n_kpts)
+    end
     return nothing
 end
 
-function _transform_operator_input(::HamiltonianPosition, model::Model)
+_has_nan_or_partial_nan(x::Real) =
+    isnan(x) || (hasfield(typeof(x), :partials) && any(_has_nan_or_partial_nan, getfield(x, :partials)))
+
+function _transform_operator_input(hp::HamiltonianPosition, model::Model)
     kneighbors = model.kneighbors
-    hamiltonian_overlap = _hamiltonian_times_position_kspace(
-        model.overlaps,
-        kneighbors.kpb_k,
-        kneighbors.kpb_G,
-        model.eigenvalues,
-    )
+    hamiltonian_overlap = if isnothing(hp.hamiltonian_bloch)
+        any(_has_nan_or_partial_nan, model.eigenvalues) && throw(
+            ArgumentError(
+                "`HamiltonianPosition` cannot use `model.eigenvalues` because the model " *
+                    "is in a rotated (non-eigen) Bloch frame whose eigenvalue derivatives " *
+                    "are undefined (`NaN`). Pass `hamiltonian_bloch` (e.g. from " *
+                    "`subspace_hamiltonian`) to `TightBindingModel` or `HamiltonianPosition(H_sub)`."
+            )
+        )
+        _hamiltonian_times_position_kspace(
+            model.overlaps,
+            kneighbors.kpb_k,
+            kneighbors.kpb_G,
+            model.eigenvalues,
+        )
+    else
+        _hamiltonian_times_position_kspace(
+            model.overlaps,
+            kneighbors.kpb_k,
+            kneighbors.kpb_G,
+            hp.hamiltonian_bloch,
+        )
+    end
     wannier_hamiltonian_overlap = transform_gauge(
         hamiltonian_overlap, kneighbors.kpb_k, model.gauges
     )
 
     n_wann = n_wannier(model)
     n_kpts = n_kpoints(model)
-    T = eltype(wannier_hamiltonian_overlap)
+    T = promote_type(
+        eltype(wannier_hamiltonian_overlap),
+        Complex{real(eltype(kneighbors.kstencil.bweights))},
+        Complex{real(eltype(eltype(kneighbors.kstencil.bvectors)))},
+    )
     values = zeros(T, n_wann, n_wann, 3, n_kpts)
     # the stencil's b-vectors, the same at every kpoint (see the note on kpoint
     # coordinate precision in the `KSpaceStencil` docstring)

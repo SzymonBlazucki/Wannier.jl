@@ -210,9 +210,16 @@ function _allocate_interpolation_workspace(plan::_InterpolationPlan)
         )
     end
     primitive_values = NamedTuple{additional_operator_names}(primitive_arrays)
+    T_op = T
+    for operator_name in plan.primitive_operators
+        T_op = promote_type(T_op, eltype(getproperty(model.operators, operator_name).coefficients))
+    end
+    for operator_name in plan.derivative_operators
+        T_op = promote_type(T_op, eltype(getproperty(model.operators, operator_name).coefficients))
+    end
     derivative_arrays = map(plan.derivative_operators) do operator_name
         operator = getproperty(model.operators, operator_name)
-        Array{eltype(operator.coefficients)}(
+        Array{T_op}(
             undef, size(operator.coefficients)[1:(end - 1)]..., 3, batch_size
         )
     end
@@ -226,7 +233,7 @@ function _allocate_interpolation_workspace(plan::_InterpolationPlan)
             operator = getproperty(model.operators, operator_name)
             prod(size(operator.coefficients)[1:(end - 1)])
         end
-        derivative_values = Matrix{T}(
+        derivative_values = Matrix{T_op}(
             undef, maximum_values, batch_size
         )
     end
@@ -235,7 +242,7 @@ function _allocate_interpolation_workspace(plan::_InterpolationPlan)
     diagonalization = _HermitianDiagonalizationWorkspace(T, n_wann)
     operator_product = if !isempty(plan.derivative_operators) ||
             :operator_rotation in plan.intermediates
-        Matrix{T}(undef, n_wann, n_wann)
+        Matrix{T_op}(undef, n_wann, n_wann)
     else
         nothing
     end

@@ -114,12 +114,18 @@ function Model(
     # then carry only the unitary rotation, no redundant subspace factor
     frozen = nbands == nwann ? trues(size(frozen_states)) : BitMatrix(frozen_states)
 
-    T = promote_type(eltype(crystal.lattice), real(eltype(overlaps)), real(eltype(gauges)))
+    T = promote_type(
+        eltype(crystal.lattice),
+        eltype(kneighbors.kstencil.bweights),
+        real(eltype(overlaps)),
+        real(eltype(gauges)),
+        eltype(eigenvalues),
+    )
     CT = Complex{T}
 
     return Model{T}(
         Crystal{T}(crystal),
-        kneighbors,
+        KpointNeighbors{T}(kneighbors),
         Array{CT, 4}(overlaps),
         Array{CT, 3}(gauges),
         Matrix{T}(eigenvalues),

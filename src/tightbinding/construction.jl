@@ -178,24 +178,58 @@ Build the tight-binding model of `model` re-gauged with `gauge`
 [`localize`](@ref)) instead of `model.gauges`. Keyword arguments are those of
 `TightBindingModel(::Model)`.
 """
-TightBindingModel(model::Model, gauge::AbstractArray{<:Complex, 3}; kwargs...) =
-    TightBindingModel(Model(model; gauges = gauge); kwargs...)
+TightBindingModel(
+    model::Model,
+    gauge::AbstractArray{<:Complex, 3};
+    hamiltonian_bloch::Union{Nothing, BlochOperator} = nothing,
+    kwargs...,
+) = _tightbinding_from_bloch(model, gauge, hamiltonian_bloch; kwargs...)
 
-function TightBindingModel(
-        model::Model;
+"""
+    TightBindingModel(model::Model, gauge, hamiltonian_bloch::BlochOperator; kwargs...)
+
+Positional overload passing the Bloch-frame subspace Hamiltonian `hamiltonian_bloch`
+(e.g. from [`subspace_hamiltonian`](@ref)) as a differentiable argument so both
+forward-mode and reverse-mode automatic differentiation propagate derivatives
+through `hamiltonian_bloch`.
+"""
+TightBindingModel(
+    model::Model,
+    gauge::AbstractArray{<:Complex, 3},
+    hamiltonian_bloch::Union{Nothing, BlochOperator};
+    kwargs...,
+) = _tightbinding_from_bloch(model, gauge, hamiltonian_bloch; kwargs...)
+
+TightBindingModel(
+    model::Model;
+    hamiltonian_bloch::Union{Nothing, BlochOperator} = nothing,
+    kwargs...,
+) = _tightbinding_from_bloch(model, model.gauges, hamiltonian_bloch; kwargs...)
+
+function _tightbinding_from_bloch(
+        model_in::Model,
+        gauge::AbstractArray{<:Complex, 3},
+        hamiltonian_bloch::Union{Nothing, BlochOperator};
         operators::NamedTuple = (;),
         Rspace_scheme::RSpaceScheme = MinimumDistance(),
         symmetry = nothing,
     )
+    model = gauge === model_in.gauges ? model_in : Model(model_in; gauges = gauge)
     isnothing(symmetry) || symmetry isa WannierSymmetry ||
         throw(ArgumentError("symmetry must be a WannierSymmetry or nothing"))
     haskey(operators, :hamiltonian) &&
         throw(ArgumentError(":hamiltonian is constructed from model.eigenvalues"))
 
-    hamiltonian = BlochOperator(
-        model.eigenvalues; law = Scalar(time_reversal = Even()), hermitian = true
-    )
-    operator_inputs = merge((; hamiltonian), operators)
+    hamiltonian = if isnothing(hamiltonian_bloch)
+        BlochOperator(
+            model.eigenvalues; law = Scalar(time_reversal = Even()), hermitian = true
+        )
+    else
+        hamiltonian_bloch
+    end
+    bound_operators = isnothing(hamiltonian_bloch) ? operators :
+        map(op -> _bind_hamiltonian_bloch(op, hamiltonian_bloch), operators)
+    operator_inputs = merge((; hamiltonian), bound_operators)
     n_bands, n_kpts = size(model.eigenvalues)
     for (name, operator) in pairs(operator_inputs)
         applicable(

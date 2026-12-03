@@ -132,8 +132,12 @@ function _guiding_centers_vector(guides, n_wann::Integer, ::Type{T}) where {T <:
     return Vector{Vec3{T}}(guides)
 end
 
+_is_grassmann(::Objective) = false
 _check_guiding_centers(guides) = (guides === nothing || guides isa AbstractVector{<:Vec3}) ? guides :
     throw(ArgumentError("guiding_centers must be `nothing` or a vector of Vec3 (Cartesian Å), got $(typeof(guides))"))
+_check_mv_guiding_centers(guides) = _check_guiding_centers(guides)
+_resolve_guides(model, guides) = guides
+_resolve_objective_guides(model, obj::Objective) = obj
 
 """
     _apply_guiding_centers!(workspace, objective)
@@ -153,14 +157,15 @@ end
 The Marzari-Vanderbilt spread ([`Spread`](@ref), [`spread`](@ref)) as an
 [`Objective`](@ref). Works on `Model` for both the isolated (`ULayout`) and
 entangled (`XYLayout`) cases, and on `SymmetricModel`. `guiding_centers`,
-one `Vec3` per Wannier function in Cartesian Å, fixes the branches of the
-center term, see [`guiding_centers`](@ref).
+one `Vec3` per Wannier function in Cartesian Å (or `:frechet`), fixes the
+branches of the center term, see [`guiding_centers`](@ref).
 """
-struct MarzariVanderbilt{G <: Union{Nothing, Vector{<:Vec3}}} <: Objective
+struct MarzariVanderbilt{G <: Union{Nothing, Symbol, Vector{<:Vec3}}} <: Objective
     guiding_centers::G
 end
-MarzariVanderbilt(; guiding_centers = nothing) = MarzariVanderbilt(_check_guiding_centers(guiding_centers))
+MarzariVanderbilt(; guiding_centers = nothing) = MarzariVanderbilt(_check_mv_guiding_centers(guiding_centers))
 guiding_centers(obj::MarzariVanderbilt) = obj.guiding_centers
+_resolve_objective_guides(model, obj::MarzariVanderbilt) = obj
 
 default_layout(model::Model, ::MarzariVanderbilt) = isentangled(model) ? XYLayout() : ULayout()
 
@@ -177,7 +182,7 @@ function fg!(
     )
     kneighbors, overlaps = model.kneighbors, model.overlaps
     compute_MU_Mt!(ws, kneighbors, overlaps, U)
-    GU === nothing || _omega_grad!(GU, kneighbors, overlaps, ws)
+    GU === nothing || _omega_grad!(GU, kneighbors, overlaps, ws; U)
     F === nothing && return nothing
     return _omega!(kneighbors, overlaps, ws).Ω
 end
@@ -263,7 +268,7 @@ function fg!(
     compute_MU_Mt!(ws, kneighbors, overlaps, U)
     # The center penalty rides along inside the penalty-aware `_omega_grad!`
     # kernel, so it costs no extra sweep over the b-vectors.
-    GU === nothing || _omega_grad!(center_penalty(obj.targets, obj.λ), GU, kneighbors, overlaps, ws)
+    GU === nothing || _omega_grad!(center_penalty(obj.targets, obj.λ), GU, kneighbors, overlaps, ws; U)
     F === nothing && return nothing
     return _constrained_centers_spread(_omega!(kneighbors, overlaps, ws), obj).Ωtotal
 end
@@ -403,12 +408,16 @@ struct Problem{M, O <: Objective, L <: Layout, E, W}
     workspace::W
 end
 
+_resolve_objective_guides(model, obj::ConstrainedCenters) =
+    ConstrainedCenters(_resolve_objective_guides(model, obj.objective), obj.targets, obj.λ)
+
 function Problem(
         model,
         objective::Objective,
         layout::Layout = default_layout(model, objective);
         evaluation = default_evaluation(model, objective, layout),
     )
+    objective = _resolve_objective_guides(model, objective)
     ws = allocate_workspace(model, objective, layout, evaluation)
     _apply_guiding_centers!(ws, objective)
     return Problem(model, objective, layout, evaluation, ws)
@@ -430,6 +439,7 @@ function Problem(
     rotated = deepcopy(model)
     rotated.overlaps .= transform_gauge(rotated.overlaps, rotated.kneighbors.kpb_k, rotated.gauges)
     rotated.gauges .= identity_gauge(eltype(rotated.gauges), nw, n_kpoints(rotated))
+    objective = _resolve_objective_guides(rotated, objective)
     ws = allocate_workspace(rotated, objective, layout, evaluation)
     _apply_guiding_centers!(ws, objective)
     return Problem(rotated, objective, layout, evaluation, ws)
@@ -510,7 +520,8 @@ it gets its progress report for free.
 """
 function evaluate end
 
-evaluate(model::Model, ::MarzariVanderbilt, U::AbstractArray{<:Complex, 3}) = spread(model, U)
+evaluate(model::Model, obj::MarzariVanderbilt, U::AbstractArray{<:Complex, 3}) =
+    spread(model, U; guiding_centers = _resolve_guides(model, obj.guiding_centers))
 evaluate(model, obj::ConstrainedCenters, U) = _constrained_centers_spread(evaluate(model, obj.objective, U), obj)
 
 function evaluate(model::SpinModel{<:Model}, obj::CoupledSpins, (Uup, Udn)::Tuple)
