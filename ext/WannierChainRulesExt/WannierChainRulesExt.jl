@@ -2694,5 +2694,346 @@ function ChainRulesCore.rrule(
     return result, interpolate_pullback
 end
 
+function ChainRulesCore.rrule(
+        ::typeof(Wannier.coarse_bundle_tensors),
+        tb::TightBindingModel{T};
+        kgrid = (4, 4, 4),
+        frozen_max::Union{Nothing, Real} = nothing,
+        frozen_width::Real = 0.25,
+        energy_shift_offset::Real = 2.0,
+        require_position::Bool = false,
+        warn_missing_position::Bool = false,
+    ) where {T <: Real}
+    (length(kgrid) == 3 && all(>(0), kgrid)) ||
+        throw(ArgumentError("kgrid must have 3 positive integers, got $kgrid"))
+    haskey(tb.operators, :hamiltonian) ||
+        throw(ArgumentError("tb requires a :hamiltonian operator"))
+    frozen_max === nothing || frozen_width > 0 ||
+        throw(ArgumentError("frozen_width must be positive"))
+
+    hop_op = tb.operators.hamiltonian
+    pos_key = haskey(tb.operators, :position) ? :position :
+        (haskey(tb.operators, :berry_connection) ? :berry_connection : nothing)
+    pos_op = isnothing(pos_key) ? nothing : getfield(tb.operators, pos_key)
+    if pos_op === nothing
+        require_position && throw(
+            ArgumentError(
+                "coarse_bundle_tensors with `require_position = true` requires `:position` " *
+                    "or `:berry_connection` in `tb.operators`"
+            ),
+        )
+        warn_missing_position && @warn(
+            "tb.operators has no `:position` or `:berry_connection`; falling back to diagonal `tb.centers`.",
+            maxlog = 1,
+        )
+    end
+
+    kg = (Int(kgrid[1]), Int(kgrid[2]), Int(kgrid[3]))
+    CT = Complex{T}
+    nw = n_wannier(tb)
+    nR = Wannier.n_Rvectors(tb)
+    kpts = Wannier.uniform_kpoints(Vec3(kg))
+    nk = length(kpts)
+    k_xyz, xyz_k = Wannier.kpoint_mappings(kpts, collect(kg))
+    steps = (
+        Vec3(1, 0, 0), Vec3(-1, 0, 0),
+        Vec3(0, 1, 0), Vec3(0, -1, 0),
+        Vec3(0, 0, 1), Vec3(0, 0, -1),
+    )
+    bvectors_frac = [Vec3{Float64}(s ./ Vec3(kg)) for s in steps]
+    recip = Wannier.reciprocal_lattice(Mat3{T}(tb.crystal.lattice))
+    bvectors_cart = [Vec3{T}(recip * b) for b in bvectors_frac]
+    kpb_k = [xyz_k[mod1.(k_xyz[ik] .+ steps[ib], Vec3(kg))...] for ib in 1:6, ik in 1:nk]
+    phase = [cis(2π * dot(k, R)) for R in tb.Rspace.vectors, k in kpts]
+
+    H_mat = reshape(hop_op.coefficients, nw * nw, nR)
+    H_raw = reshape(Array{CT}(H_mat * phase), nw, nw, nk)
+    H = stack(Wannier._herm(view(H_raw, :, :, ik)) for ik in 1:nk)
+
+    A = if pos_op !== nothing
+        A_raw = reshape(Array{CT}(reshape(pos_op.coefficients, nw * nw * 3, nR) * phase), nw, nw, 3, nk)
+        [
+            (A_raw[i, j, α, ik] + conj(A_raw[j, i, α, ik])) / 2
+                for i in 1:nw, j in 1:nw, α in 1:3, ik in 1:nk
+        ]
+    else
+        [
+            i == j ? CT((tb.crystal.lattice * tb.centers[i])[α]) : zero(CT)
+                for i in 1:nw, j in 1:nw, α in 1:3, _ in 1:nk
+        ]
+    end
+
+    DH = Array{CT}(undef, nw, nw, 3, nk)
+    for α in 1:3
+        d_phase = [im * tb.Rspace.vectors_cart[iR][α] * phase[iR, ik] for iR in 1:nR, ik in 1:nk]
+        dHα = reshape(H_mat * d_phase, nw, nw, nk)
+        for ik in 1:nk
+            Hk = view(H, :, :, ik)
+            Ak = view(A, :, :, α, ik)
+            DH[:, :, α, ik] .= Wannier._herm(view(dHα, :, :, ik) .+ im .* (Hk * Ak .- Ak * Hk))
+        end
+    end
+
+    M = Array{CT}(undef, nw, nw, 6, nk)
+    pb_M = Matrix{_HermitianFuncPullback{T}}(undef, 6, nk)
+    cis_neg(x) = cis(-x)
+    dcis_neg(x) = -im * cis(-x)
+    for ik in 1:nk, ib in 1:6
+        ikpb = kpb_k[ib, ik]
+        bA = sum(
+            bvectors_cart[ib][α] .* ((view(A, :, :, α, ik) .+ view(A, :, :, α, ikpb)) ./ 2)
+                for α in 1:3
+        )
+        M_slice, pb_slice = rrule(Wannier._hermitian_func, cis_neg, dcis_neg, bA)
+        M[:, :, ib, ik] .= M_slice
+        pb_M[ib, ik] = pb_slice
+    end
+
+    minus_b = Wannier.SVector(2, 1, 4, 3, 6, 5)
+    has_froz = frozen_max !== nothing
+    ef = has_froz ? T(frozen_max) : zero(T)
+    tw = T(frozen_width)
+    eshift = has_froz ? (ef + T(energy_shift_offset)) : zero(T)
+
+    F = Array{CT}(undef, nw, nw, nk)
+    H_tilde = Array{CT}(undef, nw, nw, nk)
+    DH_tilde = Array{CT}(undef, nw, nw, 3, nk)
+    M_tilde = Array{CT}(undef, nw, nw, 6, nk)
+    pb_F = Vector{_HermitianFuncPullback{T}}(undef, nk)
+
+    if !has_froz
+        for ik in 1:nk
+            F[:, :, ik] .= Matrix{CT}(I, nw, nw)
+        end
+        H_tilde .= H
+        DH_tilde .= DH
+        M_tilde .= M
+    else
+        for ik in 1:nk
+            Hk = view(H, :, :, ik)
+            Fk_raw, pb_Fk = rrule(
+                Wannier._hermitian_func, Wannier._f_win, Wannier._df_win, (Hk - ef * I) ./ tw
+            )
+            pb_F[ik] = pb_Fk
+            Fk = Wannier._herm(Fk_raw)
+            F[:, :, ik] .= Fk
+            H_tilde[:, :, ik] .= Wannier._herm(Fk * (Hk - eshift * I) * Fk)
+            for α in 1:3
+                DH_tilde[:, :, α, ik] .= Wannier._herm(Fk * view(DH, :, :, α, ik) * Fk)
+            end
+        end
+        for ik in 1:nk, ib in 1:6
+            M_tilde[:, :, ib, ik] .= view(F, :, :, ik) * view(M, :, :, ib, ik) * view(F, :, :, kpb_k[ib, ik])
+        end
+    end
+
+    bundle = Wannier.CoarseBundle{T}(
+        kg, kpts, bvectors_frac, bvectors_cart, kpb_k, minus_b,
+        H, A, DH, M, F, H_tilde, DH_tilde, M_tilde,
+        has_froz ? ef : nothing, tw, eshift,
+    )
+
+    function coarse_bundle_pullback(cb_bar_thunk)
+        cb_bar = unthunk(cb_bar_thunk)
+        cb_bar isa AbstractZero && return NoTangent(), ZeroTangent()
+
+        H_bar = zeros(CT, nw, nw, nk)
+        A_bar = zeros(CT, nw, nw, 3, nk)
+        DH_bar = zeros(CT, nw, nw, 3, nk)
+        M_bar = zeros(CT, nw, nw, 6, nk)
+        F_bar = zeros(CT, nw, nw, nk)
+        bvecs_cart_bar = zeros(Vec3{T}, 6)
+
+        bv_in = _field_tangent(cb_bar, :bvectors_cart)
+        if !isnothing(bv_in)
+            for ib in 1:6
+                bvecs_cart_bar[ib] += _vec3_cotangent(T, bv_in[ib])
+            end
+        end
+        H_in = _field_tangent(cb_bar, :H)
+        !isnothing(H_in) && (H_bar .+= H_in)
+        A_in = _field_tangent(cb_bar, :A)
+        !isnothing(A_in) && (A_bar .+= A_in)
+        DH_in = _field_tangent(cb_bar, :DH)
+        !isnothing(DH_in) && (DH_bar .+= DH_in)
+        M_in = _field_tangent(cb_bar, :M)
+        !isnothing(M_in) && (M_bar .+= M_in)
+        F_in = _field_tangent(cb_bar, :F)
+        !isnothing(F_in) && (F_bar .+= F_in)
+
+        Ht_in = _field_tangent(cb_bar, :H_tilde)
+        DHt_in = _field_tangent(cb_bar, :DH_tilde)
+        Mt_in = _field_tangent(cb_bar, :M_tilde)
+
+        if !has_froz
+            !isnothing(Ht_in) && (H_bar .+= Ht_in)
+            !isnothing(DHt_in) && (DH_bar .+= DHt_in)
+            !isnothing(Mt_in) && (M_bar .+= Mt_in)
+        else
+            if !isnothing(Mt_in)
+                for ik in 1:nk, ib in 1:6
+                    ikpb = kpb_k[ib, ik]
+                    Fk = view(F, :, :, ik)
+                    Fkpb = view(F, :, :, ikpb)
+                    Mkb = view(M, :, :, ib, ik)
+                    B = view(Mt_in, :, :, ib, ik)
+                    M_bar[:, :, ib, ik] .+= Fk' * B * Fkpb'
+                    F_bar[:, :, ik] .+= B * Fkpb' * Mkb'
+                    F_bar[:, :, ikpb] .+= Mkb' * Fk' * B
+                end
+            end
+            if !isnothing(DHt_in)
+                for ik in 1:nk, α in 1:3
+                    Fk = view(F, :, :, ik)
+                    DHk = view(DH, :, :, α, ik)
+                    S = Wannier._herm(view(DHt_in, :, :, α, ik))
+                    DH_bar[:, :, α, ik] .+= Fk * S * Fk
+                    F_bar[:, :, ik] .+= S * Fk * DHk .+ DHk * Fk * S
+                end
+            end
+            if !isnothing(Ht_in)
+                for ik in 1:nk
+                    Fk = view(F, :, :, ik)
+                    ΔHk = view(H, :, :, ik) - eshift * I
+                    S = Wannier._herm(view(Ht_in, :, :, ik))
+                    H_bar[:, :, ik] .+= Fk * S * Fk
+                    F_bar[:, :, ik] .+= S * Fk * ΔHk .+ ΔHk * Fk * S
+                end
+            end
+            for ik in 1:nk
+                SF = Wannier._herm(view(F_bar, :, :, ik))
+                _, _, _, X_bar = pb_F[ik](SF)
+                H_bar[:, :, ik] .+= X_bar ./ tw
+            end
+        end
+
+        for ik in 1:nk, ib in 1:6
+            ikpb = kpb_k[ib, ik]
+            _, _, _, bA_bar = pb_M[ib, ik](view(M_bar, :, :, ib, ik))
+            df1, df2, df3 = zero(T), zero(T), zero(T)
+            for α in 1:3
+                A_avg = 0.5 .* (view(A, :, :, α, ik) .+ view(A, :, :, α, ikpb))
+                val_α = real(dot(bA_bar, A_avg))
+                α == 1 && (df1 = val_α)
+                α == 2 && (df2 = val_α)
+                α == 3 && (df3 = val_α)
+                half_b = 0.5 * bvectors_cart[ib][α]
+                A_bar[:, :, α, ik] .+= half_b .* bA_bar
+                A_bar[:, :, α, ikpb] .+= half_b .* bA_bar
+            end
+            bvecs_cart_bar[ib] += Vec3{T}(df1, df2, df3)
+        end
+
+        H_R = hop_op.coefficients
+        H_R_bar = zeros(CT, size(H_R))
+        R_cart_bar = zeros(Vec3{T}, nR)
+
+        for ik in 1:nk, α in 1:3
+            S = Wannier._herm(view(DH_bar, :, :, α, ik))
+            Hk = view(H, :, :, ik)
+            Ak = view(A, :, :, α, ik)
+            H_bar[:, :, ik] .+= im .* (Ak * S .- S * Ak)
+            A_bar[:, :, α, ik] .+= im .* (S * Hk .- Hk * S)
+            for iR in 1:nR
+                ph = phase[iR, ik]
+                ph_c = conj(ph)
+                rc_α = tb.Rspace.vectors_cart[iR][α]
+                acc_rc = zero(T)
+                for j in 1:nw, i in 1:nw
+                    H_R_bar[i, j, iR] += (-im * rc_α * ph_c) * S[i, j]
+                    acc_rc += real(conj(S[i, j]) * (im * ph * H_R[i, j, iR]))
+                end
+                R_cart_bar[iR] += Vec3{T}(
+                    α == 1 ? acc_rc : zero(T),
+                    α == 2 ? acc_rc : zero(T),
+                    α == 3 ? acc_rc : zero(T),
+                )
+            end
+        end
+
+        for ik in 1:nk
+            H_raw_bar = Wannier._herm(view(H_bar, :, :, ik))
+            for iR in 1:nR
+                ph_c = conj(phase[iR, ik])
+                for j in 1:nw, i in 1:nw
+                    H_R_bar[i, j, iR] += ph_c * H_raw_bar[i, j]
+                end
+            end
+        end
+
+        lattice_bar = zeros(T, 3, 3)
+        recip_bar = zeros(T, 3, 3)
+        for ib in 1:6
+            recip_bar .+= bvecs_cart_bar[ib] * Vec3{T}(bvectors_frac[ib])'
+        end
+        lattice_bar .-= Matrix(recip) * recip_bar' * Matrix(inv(tb.crystal.lattice))'
+
+        pos_R_bar = nothing
+        centers_bar = NoTangent()
+        if pos_op !== nothing
+            pos_R_bar = zeros(CT, size(pos_op.coefficients))
+            for ik in 1:nk, α in 1:3
+                A_raw_bar = Wannier._herm(view(A_bar, :, :, α, ik))
+                for iR in 1:nR
+                    ph_c = conj(phase[iR, ik])
+                    for j in 1:nw, i in 1:nw
+                        pos_R_bar[i, j, α, iR] += ph_c * A_raw_bar[i, j]
+                    end
+                end
+            end
+        else
+            c_bar_vec = zeros(Vec3{T}, nw)
+            for i in 1:nw
+                c_cart = Vec3{T}(
+                    sum(real(A_bar[i, i, 1, ik]) for ik in 1:nk),
+                    sum(real(A_bar[i, i, 2, ik]) for ik in 1:nk),
+                    sum(real(A_bar[i, i, 3, ik]) for ik in 1:nk),
+                )
+                lattice_bar .+= c_cart * tb.centers[i]'
+                c_bar_vec[i] = tb.crystal.lattice' * c_cart
+            end
+            centers_bar = c_bar_vec
+        end
+
+        ham_tan = Tangent{typeof(hop_op)}(;
+            coefficients = H_R_bar,
+            law = NoTangent(),
+            hermitian = NoTangent(),
+        )
+        pos_tan = pos_op === nothing ? NoTangent() :
+            Tangent{typeof(pos_op)}(;
+                coefficients = pos_R_bar,
+                law = NoTangent(),
+                hermitian = NoTangent(),
+            )
+        ops_nt = map(keys(tb.operators)) do k
+            k === :hamiltonian && return ham_tan
+            k === pos_key && return pos_tan
+            return NoTangent()
+        end
+        ops_tan = Tangent{typeof(tb.operators)}(; NamedTuple{keys(tb.operators)}(ops_nt)...)
+        cryst_tan = Tangent{typeof(tb.crystal)}(;
+            lattice = Mat3{T}(lattice_bar),
+            atom_positions = NoTangent(),
+            atom_numbers = NoTangent(),
+            atom_labels = NoTangent(),
+        )
+        rspace_tan = Tangent{typeof(tb.Rspace)}(;
+            vectors = NoTangent(),
+            vectors_cart = R_cart_bar,
+            vector_index = NoTangent(),
+        )
+        tb_tan = Tangent{typeof(tb)}(;
+            crystal = cryst_tan,
+            centers = centers_bar,
+            Rspace = rspace_tan,
+            operators = ops_tan,
+            symmetry = NoTangent(),
+        )
+        return NoTangent(), tb_tan
+    end
+
+    return bundle, coarse_bundle_pullback
+end
 
 end # module WannierChainRulesExt

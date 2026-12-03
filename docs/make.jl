@@ -187,6 +187,7 @@ makedocs(;
             "Band representations" => "api/band_representations.md",
             "Real space" => "api/realspace.md",
             "Interpolation" => "api/interpolation.md",
+            "Coarse bundle & AD" => "api/coarse_bundle.md",
             "Tools" => "api/tools.md",
         ],
     ],

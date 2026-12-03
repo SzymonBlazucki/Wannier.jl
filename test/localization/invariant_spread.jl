@@ -456,5 +456,16 @@ end
     d32 = diagnose_obstruction(m32)
     @test d32 isa ObstructionDiagnosis{Float32}
 
-    # Float32 CoarseBundle check lands in PR 07
+    tb64 = read_w90_tb(dataset"Si2_valence/outputs/WS/Si2_valence")
+    L32 = Mat3{Float32}(tb64.crystal.lattice)
+    dom32 = Wannier.RSpaceDomain(L32, tb64.Rspace.vectors)
+    tb32 = TightBindingModel(
+        Crystal{Float32}(L32, Vec3{Float32}.(tb64.crystal.atom_positions), tb64.crystal.atom_numbers, tb64.crystal.atom_labels),
+        Vec3{Float32}.(tb64.centers), dom32,
+        (; hamiltonian = Wannier.WannierOperator(ComplexF32.(tb64.operators.hamiltonian.coefficients), tb64.operators.hamiltonian.law, dom32; hermitian = true)),
+        nothing,
+    )
+    cb32 = coarse_bundle_tensors(tb32; kgrid = (2, 2, 2), warn_missing_position = false)
+    @test cb32 isa CoarseBundle{Float32}
+    @test eltype(cb32.H_tilde) === ComplexF32
 end

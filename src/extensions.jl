@@ -38,12 +38,26 @@ function projbandplot! end
 
 function get_projbandplot end
 
+export dftk_lattice
+
+"""
+    dftk_lattice(lattice::AbstractMatrix)
+
+Convert a `3 × 3` real-space lattice matrix (columns = lattice vectors in Bohr)
+to DFTK's static `Mat3` type while preserving `ForwardDiff.Dual` element types
+without defining methods on `DFTK` functions. Requires `using DFTK`.
+"""
+function dftk_lattice end
+
 function __init__()
     return Base.Experimental.register_error_hint(MethodError) do io, exc, argtypes, kwargs
         if exc.f in [bandplot, bandplot!, get_bandplot, projbandplot, projbandplot!, get_projbandplot]
             if isempty(methods(exc.f))
                 print(io, "\n$(exc.f) has no methods, yet. Makie has to be loaded for the plotting extension to be activated. Run `using Makie`, `using CairoMakie`, `using GLMakie` or any other package that also loads Makie.")
             end
+        end
+        if exc.f === dftk_lattice && isempty(methods(dftk_lattice))
+            print(io, "\ndftk_lattice has no methods, yet. Run `using DFTK` to activate the DFTK extension.")
         end
         band_representation_functions = [
             standard_setting, wyckoff_position, bloch_irreps, induced_irreps, decompose_band_representation,
