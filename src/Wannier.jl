@@ -134,6 +134,7 @@ include("io/w90/ibz.jl")
 # Band topology: stubs filled by the Crystalline extension
 include("band_topology/band_representations.jl")
 include("band_topology/kpath_irreps.jl")
+include("band_topology/obstruction.jl")
 
 # Analytic models and tools, as submodules
 include("analytic_models/AnalyticModels.jl")
