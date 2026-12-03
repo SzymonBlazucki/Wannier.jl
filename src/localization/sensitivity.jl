@@ -1254,6 +1254,9 @@ Exact real dimension of the horizontal gauge tangent space
 function _horizontal_dimension(model::Model, U::AbstractArray{<:Complex, 3}, obj::Objective = MarzariVanderbilt())
     _, nw, nk = size(U)
     (nw == 0 || nk == 0) && return 0
+    if _is_grassmann(obj)
+        return sum((2 * max(0, count(view(model.included_states, :, ik)) - nw) * max(0, nw - count(view(model.frozen_states, :, ik))) for ik in 1:nk); init = 0)
+    end
     if isisolated(model)
         return max(0, nk * nw * nw - nw)
     end
@@ -1450,7 +1453,7 @@ function _gauge_hessian_extremes(
     nw, nk = size(U, 2), size(U, 3)
     shape = isolated ? (nw, nw, nk) : size(U)
     project!(x) = isolated ? project_horizontal!(x) :
-        project_stiefel_horizontal!(x, U, model.frozen_states, model.included_states)
+        (gr ? project_grassmann_horizontal!(x, U, model.frozen_states, model.included_states) : project_stiefel_horizontal!(x, U, model.frozen_states, model.included_states))
     hvp!(out, x) = isolated ? _riemannian_hvp_isolated!(out, hvp_ws, obj, U, x) :
         _riemannian_hvp_stiefel!(out, hvp_ws, model, obj, U, x)
     res = _subspace_hessian_extremes(

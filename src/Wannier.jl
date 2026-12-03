@@ -130,6 +130,7 @@ include("localization/symmetric/symmetry_cost.jl")
 include("localization/symmetric/transfer.jl")
 include("localization/symmetric/spin.jl")
 include("localization/subspace_angles.jl")
+include("localization/invariant_spread.jl")
 include("localization/mv_hvp.jl")
 include("io/w90/ibz.jl")
 

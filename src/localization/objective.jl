@@ -135,8 +135,9 @@ end
 _is_grassmann(::Objective) = false
 _check_guiding_centers(guides) = (guides === nothing || guides isa AbstractVector{<:Vec3}) ? guides :
     throw(ArgumentError("guiding_centers must be `nothing` or a vector of Vec3 (Cartesian Å), got $(typeof(guides))"))
-_check_mv_guiding_centers(guides) = _check_guiding_centers(guides)
-_resolve_guides(model, guides) = guides
+_check_mv_guiding_centers(guides) = guides === :frechet ? :frechet :
+    (guides isa Symbol ? throw(ArgumentError("unknown guiding_centers symbol :$guides; expected :frechet")) : _check_guiding_centers(guides))
+_resolve_guides(model, guides) = guides === :frechet ? _frechet_guide_centers(model) : guides
 _resolve_objective_guides(model, obj::Objective) = obj
 
 """
@@ -165,7 +166,7 @@ struct MarzariVanderbilt{G <: Union{Nothing, Symbol, Vector{<:Vec3}}} <: Objecti
 end
 MarzariVanderbilt(; guiding_centers = nothing) = MarzariVanderbilt(_check_mv_guiding_centers(guiding_centers))
 guiding_centers(obj::MarzariVanderbilt) = obj.guiding_centers
-_resolve_objective_guides(model, obj::MarzariVanderbilt) = obj
+_resolve_objective_guides(model, obj::MarzariVanderbilt) = obj.guiding_centers === :frechet ? MarzariVanderbilt(_frechet_guide_centers(model)) : obj
 
 default_layout(model::Model, ::MarzariVanderbilt) = isentangled(model) ? XYLayout() : ULayout()
 

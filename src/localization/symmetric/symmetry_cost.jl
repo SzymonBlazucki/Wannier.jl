@@ -183,9 +183,16 @@ function _ibz_tangent_context(
     inv_sqrt_w = inv.(sqrt_w)
 
     function psym_ibz!(out, x)
-        project_mfroz_rgrad!(out, x, U_ibz, sm.frozen_states, included_ibz)
-        project_covariant!(out, sc)
-        return project_mfroz_rgrad!(out, out, U_ibz, sm.frozen_states, included_ibz)
+        if grassmann
+            out === x || copyto!(out, x)
+            project_grassmann_horizontal!(out, U_ibz, sm.frozen_states, included_ibz)
+            project_covariant!(out, sc)
+            return project_grassmann_horizontal!(out, U_ibz, sm.frozen_states, included_ibz)
+        else
+            project_mfroz_rgrad!(out, x, U_ibz, sm.frozen_states, included_ibz)
+            project_covariant!(out, sc)
+            return project_mfroz_rgrad!(out, out, U_ibz, sm.frozen_states, included_ibz)
+        end
     end
 
     wdot(A, B) = sum(
@@ -451,13 +458,18 @@ function _symmetric_tangent_projectors(
     model_adm = Model(model_base; gauges = U, included_states = included)
 
     function p_adm!(out, x)
-        return project_mfroz_rgrad!(out, x, U, frozen, included)
+        if grassmann
+            out === x || copyto!(out, x)
+            return project_grassmann_horizontal!(out, U, frozen, included)
+        else
+            return project_mfroz_rgrad!(out, x, U, frozen, included)
+        end
     end
 
     function psym(x)
         g_adm = p_adm!(similar(U), x)
         s = _symmetric_part(g_adm, U_ibz, sc, sm.frozen_states, included_ibz)
-        return s
+        return grassmann ? project_grassmann_horizontal!(s, U, frozen, included) : s
     end
 
     inv_rt_nk = inv(sqrt(T(nk)))
@@ -496,7 +508,7 @@ function _symmetric_tangent_projectors(
         return x
     end
 
-    ref_obj = MarzariVanderbilt()
+    ref_obj = grassmann ? InvariantSpread() : MarzariVanderbilt()
     dim_tot = _horizontal_dimension(model_adm, U, ref_obj)
     return (;
         model_adm,

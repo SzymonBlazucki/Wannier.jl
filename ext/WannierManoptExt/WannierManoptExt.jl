@@ -485,7 +485,7 @@ function _setup_manopt_ulayout(prob::Problem{<:Model, <:Objective, <:ULayout}, s
     nb, nw, nk = n_bands(model), n_wannier(model), n_kpoints(model)
     CT = eltype(model.gauges)
     RT = real(CT)
-    gr = false
+    gr = prob.objective isa Wannier.InvariantSpread
     base = PowerManifold(Stiefel(nb, nw, ℂ), ArrayPowerRepresentation(), nk)
     dim = gr ? 0 : max(0, nk * nw * nw - nw)
     W_in = zeros(CT, nw, nw, nk)
@@ -608,7 +608,7 @@ end
 
 function ConstrainedStiefelMesh(model::Model{T}; grassmann::Bool = false) where {T <: Real}
     nb, nw, nk = n_bands(model), n_wannier(model), n_kpoints(model)
-    ref_obj = Wannier.MarzariVanderbilt()
+    ref_obj = grassmann ? Wannier.InvariantSpread() : Wannier.MarzariVanderbilt()
     dim = Wannier._horizontal_dimension(model, model.gauges, ref_obj)
     return ConstrainedStiefelMesh{T}(
         nb, nw, nk, dim, grassmann, Matrix(model.frozen_states), Matrix(model.included_states),
@@ -618,6 +618,9 @@ end
 
 function MB.project!(M::ConstrainedStiefelMesh, Y, p, X)
     Y === X || copyto!(Y, X)
+    if M.grassmann
+        return Wannier.project_grassmann_horizontal!(Y, p, M.frozen, M.included)
+    end
     return Wannier.project_stiefel_horizontal!(Y, p, M.frozen, M.included)
 end
 
@@ -714,7 +717,7 @@ end
 
 function _setup_manopt_xylayout(prob::Problem{<:Model, <:Objective, <:XYLayout}, solver)
     model, obj, ws = prob.model, prob.objective, prob.workspace
-    M = ConstrainedStiefelMesh(model; grassmann = false)
+    M = ConstrainedStiefelMesh(model; grassmann = obj isa Wannier.InvariantSpread)
     p = _is_admissible_xy(model.gauges, M.frozen, M.included) ? copy(model.gauges) :
         Wannier._xy_retract(model.gauges, M.frozen, ws.xy)
     if solver.perturbation > 0
@@ -786,6 +789,12 @@ MB.inner(M::CovariantStiefelMesh{T}, _, X, Y) where {T} =
 MB.norm(M::CovariantStiefelMesh, p, X) = sqrt(MB.inner(M, p, X, X))
 
 function MB.project!(M::CovariantStiefelMesh, Y, q, X)
+    if M.grassmann
+        Y === X || copyto!(Y, X)
+        Wannier.project_grassmann_horizontal!(Y, q, M.ibz_mesh.frozen, M.included_ibz)
+        Wannier.project_covariant!(Y, M.sc)
+        return Wannier.project_grassmann_horizontal!(Y, q, M.ibz_mesh.frozen, M.included_ibz)
+    end
     Wannier.project_mfroz_rgrad!(Y, X, q, M.ibz_mesh.frozen, M.included_ibz)
     Wannier.project_covariant!(Y, M.sc)
     Wannier.project_mfroz_rgrad!(Y, Y, q, M.ibz_mesh.frozen, M.included_ibz)
@@ -795,7 +804,11 @@ end
 function MB.retract_polar_fused!(M::CovariantStiefelMesh, q, p, X, t::Number)
     xi_buf = copy(X)
     Wannier.project_covariant!(xi_buf, M.sc)
-    Wannier.project_mfroz_rgrad!(xi_buf, xi_buf, p, M.ibz_mesh.frozen, M.included_ibz)
+    if M.grassmann
+        Wannier.project_grassmann_horizontal!(xi_buf, p, M.ibz_mesh.frozen, M.included_ibz)
+    else
+        Wannier.project_mfroz_rgrad!(xi_buf, xi_buf, p, M.ibz_mesh.frozen, M.included_ibz)
+    end
     return MB.retract_polar_fused!(M.ibz_mesh, q, p, xi_buf, t)
 end
 

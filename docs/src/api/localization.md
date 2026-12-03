@@ -99,7 +99,7 @@ with BenchmarkTools.jl instead (see `benchmark/`).
 `ParallelTransport` calls expand to [`parallel_transport`](@ref) directly.
 
 !!! note "Manopt.jl backend coverage"
-    `ManoptLBFGS` currently implements only the `MarzariVanderbilt + ULayout` combination (isolated `max_localize`). Other `(Objective, Layout)` pairs — `XYLayout`, `ProductLayout`, `WLayout` — still require `OptimLBFGS`.
+    `ManoptLBFGS` and `ManoptTrustRegions` (activated by `using Manopt, Manifolds`) support `Model` (`ULayout`, `XYLayout`) and `SymmetricModel` (`SchurLayout`, `SymmetricXYLayout`) across all single-spin objectives (`MarzariVanderbilt`, `Frechet`, `StengelSpaldin`, `Quartic`, `InvariantSpread`, and `ConstrainedCenters`). `MarzariVanderbilt` uses zero-`Dual` analytical Riemannian HVPs; chord/quartic/Grassmann objectives also require `using ForwardDiff` for `ManoptTrustRegions`. Spin-coupled `ProductLayout` and single-rotation `WLayout` use `OptimLBFGS`.
 
 ## Migration from the pre-rewrite API
 
@@ -157,7 +157,14 @@ their own page: [Chord functionals](@ref).
 
 ```@autodocs
 Modules = [Wannier]
-Pages   = ["localization/objective.jl", "localization/quartic.jl", "localization/subspace_angles.jl"]
+Pages   = ["localization/objective.jl", "localization/quartic.jl", "localization/invariant_spread.jl", "localization/subspace_angles.jl"]
+```
+
+## Implicit sensitivity & Riemannian curvature
+
+```@autodocs
+Modules = [Wannier]
+Pages   = ["localization/sensitivity.jl"]
 ```
 
 ## Solver
