@@ -2,7 +2,8 @@ import Random
 using Optim: Optim
 using LinearAlgebra: I
 
-export solve, objective_and_gradient!, LocalizationResult, LocalizationTraceEntry, OptimLBFGS, ManoptLBFGS
+export solve, objective_and_gradient!, LocalizationResult, LocalizationTraceEntry,
+    OptimLBFGS, ManoptLBFGS, ManoptTrustRegions
 
 """
     LocalizationTraceEntry
@@ -109,7 +110,7 @@ abstract type Solver end
 # form reads as the keyword constructor, the multi-line form lists them like
 # the `Problem` display. An option that is an object (the line search) shows
 # as its type name.
-_show_option(io::IO, v::Union{Real, Symbol}) = show(io, v)
+_show_option(io::IO, v::Union{Real, Symbol, Nothing}) = show(io, v)
 _show_option(io::IO, v) = print(io, nameof(typeof(v)))
 
 function Base.show(io::IO, solver::Solver)
@@ -454,6 +455,16 @@ vanishes, do; [`StengelSpaldin`](@ref) and [`Frechet`](@ref), which are smooth
 there, do not.
 """
 _stops_on_vanishing_overlap(::Objective) = true
+_stops_on_vanishing_overlap(obj::ConstrainedCenters) = _stops_on_vanishing_overlap(obj.objective)
+
+function _warn_vanishing_overlap(iterations::Integer, smallest::Real, threshold::Real)
+    @warn "localization stopped at iteration $iterations: the smallest \
+        diagonal overlap ⟨u_n(k)|u_n(k+b)⟩ fell to $(round(smallest; sigdigits = 2)), below \
+        $(round(threshold; sigdigits = 2)). The discretized spread is discontinuous where an overlap vanishes, \
+        so this is not a converged minimum: the k-mesh is too coarse for these Wannier functions, or the \
+        (constrained) target cannot be realized by a smooth gauge. Refine the mesh or change the target; `subspace_angles` tells whether the mesh resolves the subspaces."
+    return nothing
+end
 
 """
 Vanishing-overlap stop of an `fg!(F, G, x)` closure evaluating in the workspace
@@ -614,35 +625,41 @@ _laplacian_preconditioner(_, layout, _) = throw(
     ArgumentError("precondition = :laplacian is implemented for ULayout and XYLayout gauges of a Model, not $(nameof(typeof(layout)))"),
 )
 
+function _check_manopt_options(show_every, perturbation, precondition, min_overlap)
+    show_every >= 0 || throw(ArgumentError("show_every must be nonnegative"))
+    perturbation >= 0 || throw(ArgumentError("perturbation must be nonnegative"))
+    min_overlap >= 0 || throw(ArgumentError("min_overlap must be nonnegative"))
+    precondition in (:none, :laplacian) ||
+        throw(ArgumentError("precondition must be :none or :laplacian, got $precondition"))
+    return nothing
+end
+
+_manopt_seed(seed::Nothing) = nothing
+_manopt_seed(seed::Integer) = seed >= 0 ? UInt64(seed) : reinterpret(UInt64, Int64(seed))
+
 """
-    ManoptLBFGS(; g_tol=1e-5, max_iter=200, memory_size=3,
-                 store_trace=false, show_every=0)
+    ManoptLBFGS(; g_tol=1e-5, max_iter=200, memory_size=3, perturbation=0.0,
+                 seed=nothing, precondition=:none, precondition_alpha=NaN,
+                 min_overlap=1e-3, store_trace=false, show_every=0)
 
-Manopt.jl L-BFGS driver on the Stiefel manifold. Requires loading
-`Manopt` and `Manifolds` — the actual `solve` method lives in the
-`WannierManoptExt` package extension and is only compiled once those
-packages are `using`-ed.
-
-See also [`OptimLBFGS`](@ref) for the default Optim.jl backend.
+Transported Riemannian L-BFGS driver on the Stiefel manifold via `Manopt.jl`
+(`PolarRetraction` + quotient-projected `ProjectionTransport`). When
+`precondition_alpha` is `NaN` (default), it resolves to
+`max(10 * abs(Ω0) / n_wann, 1e-6)` automatically. Requires `using Manopt, Manifolds`.
 
 # Fields
-Each keyword argument sets the field of the same name.
 $(FIELDS)
 """
 struct ManoptLBFGS <: Solver
-    """Riemannian gradient-norm stopping tolerance"""
     g_tol::Float64
-
-    """iteration cap"""
     max_iter::Int
-
-    """L-BFGS history length"""
     memory_size::Int
-
-    """retain scalar per-iteration diagnostics in the result"""
+    perturbation::Float64
+    seed::Union{Nothing, UInt64}
+    precondition::Symbol
+    precondition_alpha::Float64
+    min_overlap::Float64
     store_trace::Bool
-
-    """print every `n`th iteration, or remain quiet when zero"""
     show_every::Int
 end
 
@@ -650,27 +667,86 @@ function ManoptLBFGS(;
         g_tol::Real = 1.0e-5,
         max_iter::Integer = 200,
         memory_size::Integer = 3,
+        perturbation::Real = 0.0,
+        seed::Union{Nothing, Integer} = nothing,
+        precondition::Symbol = :none,
+        precondition_alpha::Real = NaN,
+        min_overlap::Real = 1.0e-3,
         store_trace::Bool = false,
         show_every::Integer = 0,
     )
-    show_every >= 0 || throw(ArgumentError("show_every must be nonnegative"))
+    _check_manopt_options(show_every, perturbation, precondition, min_overlap)
     return ManoptLBFGS(
-        Float64(g_tol), Int(max_iter), Int(memory_size), store_trace, Int(show_every)
+        Float64(g_tol), Int(max_iter), Int(memory_size), Float64(perturbation),
+        _manopt_seed(seed), precondition, Float64(precondition_alpha),
+        Float64(min_overlap), store_trace, Int(show_every),
     )
 end
 
-# Fallback. The extension in ext/WannierManoptExt registers concrete
-# methods on supported (Objective, Model, Layout) combinations; anything
-# not overridden lands here. Works whether the extension is loaded or not.
-function solve(::Problem, ::ManoptLBFGS)
-    return error(
-        "ManoptLBFGS is not available for this (Objective, Model, Layout). " *
-            "The current extension covers MarzariVanderbilt + ULayout (isolated " *
-            "max_localize); other variants still route through OptimLBFGS. " *
-            "If Manopt / Manifolds are not yet loaded, `using Manopt, " *
-            "Manifolds` will activate the extension."
+"""
+    ManoptTrustRegions(; g_tol=1e-8, max_iter=200, sub_max_iter=100,
+                        perturbation=0.0, seed=nothing, precondition=:none,
+                        precondition_alpha=NaN, min_overlap=1e-3,
+                        check_saddle=true, saddle_tol=1e-8,
+                        store_trace=false, show_every=0)
+
+Second-order Riemannian trust-region driver (Steihaug–Toint truncated CG with
+two-sided horizontal quotient Hessian-vector products and certified saddle
+escape) via `Manopt.jl`. Requires `using Manopt, Manifolds` (`MarzariVanderbilt`
+uses analytical zero-`Dual` HVPs; chord/quartic/Grassmann objectives also require
+`using ForwardDiff`).
+
+# Fields
+$(FIELDS)
+"""
+struct ManoptTrustRegions <: Solver
+    g_tol::Float64
+    max_iter::Int
+    sub_max_iter::Int
+    perturbation::Float64
+    seed::Union{Nothing, UInt64}
+    precondition::Symbol
+    precondition_alpha::Float64
+    min_overlap::Float64
+    check_saddle::Bool
+    saddle_tol::Float64
+    store_trace::Bool
+    show_every::Int
+end
+
+function ManoptTrustRegions(;
+        g_tol::Real = 1.0e-8,
+        max_iter::Integer = 200,
+        sub_max_iter::Integer = 100,
+        perturbation::Real = 0.0,
+        seed::Union{Nothing, Integer} = nothing,
+        precondition::Symbol = :none,
+        precondition_alpha::Real = NaN,
+        min_overlap::Real = 1.0e-3,
+        check_saddle::Bool = true,
+        saddle_tol::Real = 1.0e-8,
+        store_trace::Bool = false,
+        show_every::Integer = 0,
+    )
+    _check_manopt_options(show_every, perturbation, precondition, min_overlap)
+    sub_max_iter >= 1 || throw(ArgumentError("sub_max_iter must be at least 1"))
+    saddle_tol >= 0 || throw(ArgumentError("saddle_tol must be nonnegative"))
+    return ManoptTrustRegions(
+        Float64(g_tol), Int(max_iter), Int(sub_max_iter), Float64(perturbation),
+        _manopt_seed(seed), precondition, Float64(precondition_alpha),
+        Float64(min_overlap), check_saddle, Float64(saddle_tol),
+        store_trace, Int(show_every),
     )
 end
+
+# Fallbacks overridden in `ext/WannierManoptExt` on supported (Model, Objective, Layout) triples.
+_manopt_fallback(name, pkgs) = error(
+    "$name is not available for this (Objective, Model, Layout). " *
+        "The extension covers Model (ULayout, XYLayout) and SymmetricModel (SchurLayout, SymmetricXYLayout). " *
+        "Run `using $pkgs` to activate it."
+)
+solve(::Problem, ::ManoptLBFGS) = _manopt_fallback("ManoptLBFGS", "Manopt, Manifolds")
+solve(::Problem, ::ManoptTrustRegions) = _manopt_fallback("ManoptTrustRegions", "Manopt, Manifolds")
 
 """
     solve(prob, solver)
@@ -753,7 +829,8 @@ function _run_optim(fg!, x0, man, solver::OptimLBFGS; P = nothing, callback = no
         x0,
         method,
         Optim.Options(;
-            f_reltol = solver.f_tol,
+            f_reltol = solver.f_tol > 0 ? solver.f_tol : -1.0,
+            f_abstol = -1.0,
             g_tol = solver.g_tol,
             iterations = solver.max_iter,
             allow_f_increases = true,
@@ -825,11 +902,7 @@ function solve(prob::Problem, solver::OptimLBFGS)
     elapsed_seconds = (time_ns() - start_time) / 1.0e9
     solution = finalize_result(model, layout, Optim.minimizer(opt))
     reason = _optim_termination_reason(opt, vanishing)
-    reason === :vanishing_overlap && @warn "localization stopped at iteration $(Optim.iterations(opt)): the smallest \
-        diagonal overlap ⟨u_n(k)|u_n(k+b)⟩ fell to $(round(vanishing.smallest[]; sigdigits = 2)), below \
-        $(round(threshold; sigdigits = 2)). The discretized spread is discontinuous where an overlap vanishes, \
-        so this is not a converged minimum: the k-mesh is too coarse for these Wannier functions, or the \
-        (constrained) target cannot be realized by a smooth gauge. Refine the mesh or change the target; `subspace_angles` tells whether the mesh resolves the subspaces."
+    reason === :vanishing_overlap && _warn_vanishing_overlap(Optim.iterations(opt), vanishing.smallest[], threshold)
     result = LocalizationResult(
         solution,
         Float64(Optim.minimum(opt)),

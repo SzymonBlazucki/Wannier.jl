@@ -136,9 +136,11 @@ struct Quartic{R <: Union{Nothing, Vector{<:Vec3}}, G <: Union{Nothing, Vector{<
     end
 end
 
+_stops_on_vanishing_overlap(obj::Quartic) = obj.centering === :actual
+
 """The quartic energy is a sum of squared neighbor distances only for positive stencil weights."""
 function _check_positive_bweights(wb)
-    all(>(0), wb) && return nothing
+    (all(w -> _primal_real(w) >= 0, wb) && any(w -> _primal_real(w) > 0, wb)) && return nothing
     throw(
         ArgumentError(
             "the quartic energy needs a stencil with positive weights, got $(minimum(wb)); \

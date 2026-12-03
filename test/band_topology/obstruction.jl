@@ -128,7 +128,13 @@ end
             localize(m_qsh, Wannier.ParallelTransport(; use_U = true))
         end
     end
-    # ManoptTrustRegions TRS-breaking localization check lands in PR 03
+    U_tr = Wannier.solve(
+        Wannier.Problem(Wannier.Model(m_qsh; gauges = U_pt), MarzariVanderbilt(), Wannier.ULayout()),
+        ManoptTrustRegions(; min_overlap = 0.0, g_tol = 1.0e-10),
+    ).solution
+    @test minimum(kramers_overlap(U_tr, sm_qsh)) < 0.99
+    @test spread(m_qsh, U_tr).Ω < spread(m_qsh).Ω - 0.1
+    @test wilson_z2_invariants(m_qsh, U_tr)[1][3] == [1]
 
     # Entangled 4 -> 2 KaneMele: TRS-breaking disentangled subspace breaks Kramers pairing -> returns nothing
     m_ent = Wannier.Model(tb_qsh, [6, 6, 1]; bands = 1:4, projections = [1, 3])

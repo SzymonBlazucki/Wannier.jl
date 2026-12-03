@@ -44,6 +44,7 @@ include("localization/chord_functional.jl")
 include("localization/stengel_spaldin.jl")
 include("localization/frechet.jl")
 include("localization/localize.jl")
+include("localization/sensitivity.jl")
 include("localization/parallel_transport/parallel_transport.jl")
 include("localization/split.jl")
 
@@ -129,6 +130,7 @@ include("localization/symmetric/symmetry_cost.jl")
 include("localization/symmetric/transfer.jl")
 include("localization/symmetric/spin.jl")
 include("localization/subspace_angles.jl")
+include("localization/mv_hvp.jl")
 include("io/w90/ibz.jl")
 
 # Band topology: stubs filled by the Crystalline extension
